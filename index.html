@@ -1237,7 +1237,7 @@ function toPlayerJson5(groups, mode = "z1") {
 const GAME_MODES = {
   z1: { key: "z1", game: "Zelda 1", randomizer: "ZORA",
         uses: ["Overworld", "Dungeon", "LastDungeon", "Ending", "Title"],   // Title: ZORA 2.0 beta 9 and later
-        defaultUses: ["Dungeon", "LastDungeon"],      // ZORA's own default
+        defaultUses: [],                              // picked per track (was Dungeon + Last dungeon, which tagged every untagged export)
         labels: { LastDungeon: "Last dungeon" },
         groupPsc: 0, alwaysEnabled: true,
         bankRoom: 0x2000 },                           // ZORA: a module must fit 8 KB (was 10 KB before the newer ZORA)
