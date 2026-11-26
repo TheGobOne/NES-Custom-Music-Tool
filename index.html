@@ -105,6 +105,7 @@
   .gamelist { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--line); border-radius: 4px; }
   .gamelist ol { margin: 4px 0 0; padding-left: 28px; columns: 3 220px; }
   label.pick { display: inline-block; }
+  #recent button { max-width: 9em; font-size: 13px; padding: 3px 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
   label.pick input { display: none; }
   body.dropping { outline: 3px dashed #4a90e2; outline-offset: 8px; }
 </style>
@@ -149,7 +150,8 @@ so the Export buttons can't save anything here. Download "NES Custom Music Tool.
 
 <div id="app" hidden>
 <p class="intro">Making a music pack for <b class="mGame"></b> (<span class="mRando"></span>).
-Everything runs in this page; nothing is uploaded anywhere. <button id="changeGame">Change game</button></p>
+Everything runs in this page; nothing is uploaded anywhere. <button id="changeGame">Change game</button>
+<span id="recent" role="group" aria-label="Recent files"></span></p>
 
 <fieldset>
   <legend>1. Add files</legend>
@@ -2375,7 +2377,7 @@ async function collect(files, problems) {
   return out.sort((a, b) => a.path.localeCompare(b.path, undefined, { numeric: true }));
 }
 
-async function addFiles(files, reimport = false, into = null, only = null) {
+async function addFiles(files, reimport = false, into = null, only = null, save = true) {
   const myEpoch = epoch;
   // re-import: the games in the list now, whose settings carry over to the fresh conversions
   // (into: a game picked with its own Re-import button, which the first music file replaces)
@@ -2394,6 +2396,7 @@ async function addFiles(files, reimport = false, into = null, only = null) {
                   : "No NSF, NSFe, M3U or JSON5 files found in what was added.", true);
     return;
   }
+  if (!reimport && save) remember(files).catch(err => console.warn("Recent files not saved:", err));
   // .m3u playlists: track names and order for the .nsf files they name
   const stem = n => n.replace(/\.[^.]+$/, "").toLowerCase();
   const playlists = new Map(), listDir = new Map();     // listDir: the folder each playlist was found in
@@ -2506,6 +2509,50 @@ document.addEventListener("drop", async e => {
   addFiles(files);
 });
 
+// ---- recent files: copies of what was added, kept in this browser (IndexedDB), newest first ------
+const RECENT_MAX = 3;
+let recent = [];
+function recentStore(access, use) {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open("nesMusicRecent", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("kv");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result, tx = db.transaction("kv", access), request = use(tx.objectStore("kv"));
+      tx.oncomplete = () => { db.close(); resolve(request.result); };
+      tx.onabort = () => { db.close(); reject(tx.error); };
+    };
+  });
+}
+function showRecent() {
+  $("recent").replaceChildren(...recent.slice(0, RECENT_MAX).flatMap(r => {
+    const b = document.createElement("button");
+    b.textContent = r.label;
+    b.title = `Load ${r.label}` + (r.when ? `, as it was on ${r.when}` : "");
+    // save = false: loading a saved copy must not give it today's date (or move the buttons around)
+    b.addEventListener("click", () => addFiles(r.files.map(({ file, path }) =>
+      Object.defineProperty(new File([file], file.name), "webkitRelativePath", { value: path })), false, null, null, false));
+    return [" ", b];
+  }));
+}
+const recentReady = recentStore("readonly", s => s.get("list")).then(list => { recent = list || []; showRecent(); }).catch(() => {});
+async function remember(files) {
+  // the path is kept beside each file: a stored File loses webkitRelativePath
+  // the bytes are copied now: a picked File stops being readable (or changes) if the file on disk is saved over
+  const list = await Promise.all(files.filter(f => RELEVANT.test(f.name) || /\.(zip|7z)$/i.test(f.name))
+    .map(async f => ({ path: f.webkitRelativePath || f.name, file: new File([await f.arrayBuffer()], f.name) })));
+  if (!list.length) return;
+  await recentReady;
+  const key = list.map(x => x.path).sort().join("\n");
+  const folder = list[0].path.includes("/") && list[0].path.split("/")[0];
+  const label = folder && list.every(x => x.path.startsWith(folder + "/")) ? folder + "/"
+    : list[0].file.name + (list.length > 1 ? ` + ${list.length - 1} more` : "");
+  const when = new Date().toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+  recent = [{ key, label, when, files: list }, ...recent.filter(r => r.key !== key)].slice(0, RECENT_MAX);
+  showRecent();
+  // shortcut: if the browser refuses (private window, storage full) the list lasts only until reload
+  recentStore("readwrite", s => s.put(recent, "list")).catch(err => console.warn("Recent files not saved:", err));
+}
 let groupCounter = 0;
 function newGroup(title, author, safe, collapsed = false) {
   const g = { rid: ++groupCounter, title, author, safe, tracks: [], body: document.createElement("tbody"), collapsed };
