@@ -42,6 +42,10 @@
   button.remove:hover:not(:disabled), #clear:hover:not(:disabled) { background: #c0392b; border-color: #c0392b; color: #fff; }
   @media (prefers-color-scheme: dark) { button.remove, #clear { color: #ff8a80; border-color: color-mix(in srgb, #ff8a80 50%, Canvas); background: color-mix(in srgb, #ff8a80 8%, Canvas); } button.remove:hover:not(:disabled), #clear:hover:not(:disabled) { background: #c0392b; border-color: #c0392b; color: #fff; } }
   button.play { width: 84px; white-space: nowrap; }
+  button.favorite { width: 34px; min-width: 34px; padding: 1px 0; border: 0; background: transparent; color: #b58a24; font-size: 21px; line-height: 1; }
+  button.favorite:hover:not(:disabled) { background: color-mix(in srgb, #eab308 16%, transparent); }
+  tr.isFavorite td.name { font-weight: 600; }
+  tr.isFavorite td:nth-child(2) { background: color-mix(in srgb, #eab308 10%, transparent); }
   #status { margin: 8px 0 0; color: var(--muted); }
   #status.error { color: #d33; }
   #framedNote { color: #d33; font-weight: 600; }
@@ -132,11 +136,11 @@ so the Export buttons can't save anything here. Download "NES Custom Music Tool.
       <li><b>Pick the game</b> your pack is for: Zelda 1 (ZORA), Zelda 2 (Z2R), Dragon Warrior (DWR) or Combined for all three.</li>
       <li><b>Add your music.</b> Drop NSF or NSFe files (or a zip / 7z / folder of them), or an existing .json5 pack onto the page.
         For a plain .nsf, add its .m3u playlist too so the tracks get names and the sound effects are left out. An .nsfe has them built in.</li>
-      <li><b>Check the tracks.</b> Play them, tick the ones you want, and tag each with where it can play ("Use for").
+      <li><b>Check the tracks.</b> Play them, tick the ones you want, mark favorites with the star, and tag each with where it can play ("Use for").
         Tracks that don't loop are cut at the max length. If a track sounds buzzy in the game, try its Smooth box. Search finds games and tracks; the Radio plays your ticked tracks at random.</li>
       <li><b>Normalize volumes</b> to set every track to the same loudness, so the music sits right against the game's sound effects.
         Adjust the target level if it's too loud or quiet in the game, and fix any single track with its Vol box.</li>
-      <li><b>Export</b> the .json5 pack and load it in the randomizer. Keep your master pack: add more games to it later, and use
+      <li><b>Export</b> the .json5 pack and load it in the randomizer. Use Export Favorites JSON5 to save just your starred tracks. Keep your master pack: add more games to it later, and use
         Re-import when the tool is improved to rebuild tracks from the original files without losing your ticks and tags.</li>
     </ol>
   </details>
@@ -232,12 +236,13 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
 </fieldset>
 
 <table id="tracks" hidden>
-  <thead><tr><th></th><th>On</th><th>#</th><th>Name</th><th>Use for</th><th>Loop</th><th title="Flatten a fast volume wobble (tremolo) that sounds buzzy">Smooth</th><th class="num">Vol %</th><th>Level</th><th class="num">Length</th><th class="num">Size</th><th>Notes</th></tr></thead>
+  <thead><tr><th></th><th title="Mark this track as a favorite">★</th><th>On</th><th>#</th><th>Name</th><th>Use for</th><th>Loop</th><th title="Flatten a fast volume wobble (tremolo) that sounds buzzy">Smooth</th><th class="num">Vol %</th><th>Level</th><th class="num">Length</th><th class="num">Size</th><th>Notes</th></tr></thead>
 </table>
 
 <fieldset id="exportbox" hidden>
   <legend>3. Export</legend>
   <button id="export" disabled>Export JSON5</button>
+  <button id="exportFavorites" disabled>Export Global Favorites JSON5</button>
   <button id="exportEach" disabled>Export each game separately</button>
   <button id="exportZora" disabled hidden>Export master for ZORA</button>
   <button id="exportZ2r" disabled hidden>Export master for Z2R</button>
@@ -1221,6 +1226,7 @@ function toPlayerJson5(groups, mode = "z1") {
       L.push("\t\t\t\t{");
       if (alwaysEnabled || !it.enabled) L.push(`\t\t\t\t\tenabled: ${s(it.enabled)},`);
       L.push(`\t\t\t\t\ttitle: ${s(it.title)},`);
+      if (it.favorite) L.push(`\t\t\t\t\tfavorite: true,`);
       if (it.uses) L.push(`\t\t\t\t\tuses: ${s(it.uses)},`);
       if (it.primary_square_chan !== undefined) L.push(`\t\t\t\t\tprimary_square_chan: ${s(it.primary_square_chan)},`);
       L.push(`\t\t\t\t\tdata: ${s(it.data)}`, "\t\t\t\t},");
@@ -2324,12 +2330,34 @@ const targetLoudness = () => REFERENCE_LOUDNESS * Math.max(30, Math.min(150, +$(
 let NORMALIZE_TOLERANCE = 0.10;
 const safetyText = () => `±${Math.round(NORMALIZE_TOLERANCE * 100)}%`;
 const allTracks = () => groups.flatMap(g => g.tracks);
+const FAVORITES_STORAGE_KEY = "nes-custom-music-tool-favorites-v1";
+function favoriteStorageKey(groupTitle, author, number) {
+  return `${String(groupTitle).trim().toLowerCase()}::${String(author || "").trim().toLowerCase()}::${number}`;
+}
+function legacyFavoriteStorageKey(groupTitle, number) { return `${String(groupTitle).trim().toLowerCase()}::${number}`; }
+function readStoredFavorites() {
+  try { return JSON.parse(localStorage.getItem(FAVORITES_STORAGE_KEY) || "{}"); } catch { return {}; }
+}
+function writeStoredFavorite(t) {
+  try {
+    const saved = readStoredFavorites();
+    const key = favoriteStorageKey(t.group.title, t.group.author, t.number);
+    const legacyKey = legacyFavoriteStorageKey(t.group.title, t.number);
+    if (t.favorite) saved[key] = true;
+    else delete saved[key];
+    delete saved[legacyKey];
+    localStorage.setItem(FAVORITES_STORAGE_KEY, JSON.stringify(saved));
+  } catch { /* Favorites still work for this session if storage is unavailable. */ }
+}
 const effectiveVolume = t => t.vol;
 function refreshButtons() {
   const any = allTracks().some(t => t.data);
   $("meta").hidden = $("tracks").hidden = $("exportbox").hidden = $("radiobox").hidden = !groups.length;
   fitNames();
   $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = busy > 0 || !any;
+  const favoriteCount = allTracks().filter(t => t.data && t.favorite).length;
+  $("exportFavorites").disabled = busy > 0 || favoriteCount === 0;
+  $("exportFavorites").textContent = `Export Global Favorites JSON5 (${favoriteCount})`;
   updateRoomCheck();
 }
 
@@ -2557,7 +2585,7 @@ let groupCounter = 0;
 function newGroup(title, author, safe, collapsed = false) {
   const g = { rid: ++groupCounter, title, author, safe, tracks: [], body: document.createElement("tbody"), collapsed };
   const tr = document.createElement("tr"); tr.className = "group";
-  tr.innerHTML = `<td colspan="12"><div class="ghead"><button class="toggle" title="Show or hide this game's tracks"></button>
+  tr.innerHTML = `<td colspan="13"><div class="ghead"><button class="toggle" title="Show or hide this game's tracks"></button>
     <label>Title <input type="text" class="gt"></label>
     <div class="gcol">
       <div><label><input type="checkbox" class="gs"> Safe for Streaming</label> <span class="gwarn" hidden title="This game was converted from a plain .nsf with no .m3u playlist, so its tracks are named Song 1, Song 2… and every track in the file is listed (sound effects too). Add the .m3u with the NSF (Re-import this game), or use Import playlist.">⚠ no playlist: track names are generic</span> <span class="gcount note"></span> <span class="gsum note"></span></div>
@@ -2643,7 +2671,7 @@ function newGroup(title, author, safe, collapsed = false) {
   });
   g.body.appendChild(tr);
   // two sections under each game: ticked tracks (exported as on), then unticked ones
-  const head = cls => { const r = document.createElement("tr"); r.className = "sub " + cls; r.innerHTML = `<td colspan="12"></td>`; g.body.appendChild(r); return r; };
+  const head = cls => { const r = document.createElement("tr"); r.className = "sub " + cls; r.innerHTML = `<td colspan="13"></td>`; g.body.appendChild(r); return r; };
   g.onHead = head("onHead"); g.offHead = head("offHead");
   g.offHead.firstChild.innerHTML = `<button class="offToggle" title="Show or hide the unticked tracks"></button> <span></span>`;
   g.offCollapsed = true;
@@ -2693,6 +2721,15 @@ async function reimportFromPack(bytes, fileName, re, myEpoch) {
       if (!t && old.tracks.length === items.length && !used.has(old.tracks[i])) t = old.tracks[i];
       if (!t) continue;
       used.add(t); matched++;
+      t.favorite = !!(t.favorite || it.favorite === true);
+      writeStoredFavorite(t);
+      const favoriteButton = t.row && t.row.querySelector(".favorite");
+      if (favoriteButton) {
+        favoriteButton.textContent = t.favorite ? "★" : "☆";
+        favoriteButton.setAttribute("aria-pressed", String(t.favorite));
+        favoriteButton.title = t.favorite ? "Remove from favorites" : "Add to favorites";
+        t.row.classList.toggle("isFavorite", t.favorite);
+      }
       setStatus(`${fileName}: restoring ${it.title || "track " + (i + 1)}…`);
       await tick();
       try {
@@ -2734,7 +2771,7 @@ async function openJson5(bytes, fileName, myEpoch, dup = null) {
       setStatus(`${fileName}: reading track ${i + 1} of ${group.items.length}…`);
       await tick();
       const it = group.items[i];
-      const t = { number: i + 1, name: it.title || `Song ${i + 1}`, enabled: (it.enabled ?? group.enabled) !== false, vol: 100, fromPack: true,   // as ZORA/Z2R read it
+      const t = { number: i + 1, name: it.title || `Song ${i + 1}`, enabled: (it.enabled ?? group.enabled) !== false, favorite: it.favorite === true, vol: 100, fromPack: true,   // as ZORA/Z2R read it
                   uses: normalizeUses(it.uses, packGame), psc: it.primary_square_chan ?? group.primary_square_chan ?? 0 };
       try {
         t.data = await moduleData(it.data);
@@ -3037,9 +3074,13 @@ window.addEventListener("resize", () => fitNames(true));
 
 function addRow(g, t) {
   t.group = g;
+  const storedFavorites = readStoredFavorites();
+  t.favorite = !!(t.favorite || storedFavorites[favoriteStorageKey(g.title, g.author, t.number)]
+    || storedFavorites[legacyFavoriteStorageKey(g.title, t.number)]);
   const tr = document.createElement("tr");
   const ok = !!t.data;
   tr.innerHTML = `<td><button class="play" ${ok && t.info.frames ? "" : "disabled"}>▶ Play</button></td>
+    <td><button class="favorite" type="button" aria-pressed="${t.favorite}" title="${t.favorite ? "Remove from favorites" : "Add to favorites"}">${t.favorite ? "★" : "☆"}</button></td>
     <td><input type="checkbox" class="on" ${t.enabled ? "checked" : ""} ${ok ? "" : "disabled"}></td>
     <td>${t.number}</td><td class="name"><textarea rows="1" spellcheck="false"></textarea></td>
     <td class="uses"></td>
@@ -3091,7 +3132,18 @@ function addRow(g, t) {
     showLevel(t);
     if (playing === t) play(t);
   });
-  t.button = tr.querySelector("button");
+  const favoriteButton = tr.querySelector(".favorite");
+  favoriteButton.addEventListener("click", () => {
+    t.favorite = !t.favorite;
+    favoriteButton.textContent = t.favorite ? "★" : "☆";
+    favoriteButton.setAttribute("aria-pressed", String(t.favorite));
+    favoriteButton.title = t.favorite ? "Remove from favorites" : "Add to favorites";
+    tr.classList.toggle("isFavorite", t.favorite);
+    writeStoredFavorite(t);
+    refreshButtons();
+  });
+  tr.classList.toggle("isFavorite", t.favorite);
+  t.button = tr.querySelector(".play");
   t.button.addEventListener("click", () => playing === t ? stop() : play(t));
   tr.hidden = g.collapsed;
   t.row = tr;
@@ -3566,14 +3618,14 @@ function buildExport(game = null, only = null) {
       items: g.tracks.filter(t => t.data && exportTags(t.uses, game).length).map(t => {
         const data = exportData(t);
         return { enabled: t.enabled && !(gm.bankRoom && data.length > gm.bankRoom), title: t.name.trim() || `Song ${t.number}`,
-          uses: exportTags(t.uses, game), primary_square_chan: t.psc, data: toBase64(data) };
+          favorite: !!t.favorite, uses: exportTags(t.uses, game), primary_square_chan: t.psc, data: toBase64(data) };
       }),
     })).filter(g => g.items.length);
   }
   return gs.map(g => ({
     title: g.title, author: g.author, primary_square_chan: mode.groupPsc, streaming_safe: g.safe,
     items: g.tracks.filter(t => t.data).map(t => ({ enabled: t.enabled, title: t.name.trim() || `Song ${t.number}`,
-      uses: exportUses(t), primary_square_chan: t.psc,
+      favorite: !!t.favorite, uses: exportUses(t), primary_square_chan: t.psc,
       data: toBase64(exportData(t)) })),
   })).filter(g => g.items.length);
 }
@@ -3589,6 +3641,27 @@ $("export").addEventListener("click", () => exportGuard(async () => {
   const items = out.flatMap(g => g.items);
   $("exportnote").textContent = `Saved ${saved}: ${out.length} group(s), ${items.filter(i => i.enabled).length} of ${items.length} tracks on.`
     + (FRAMED ? FRAMED_HINT : "");
+}));
+
+// Export only favorited tracks, keeping the same group and track format as normal music packs.
+$("exportFavorites").addEventListener("click", () => exportGuard(async () => {
+  const combined = mode.key === "combined";
+  const out = groups.map(g => ({
+    title: g.title, author: g.author, primary_square_chan: combined ? 0 : mode.groupPsc, streaming_safe: g.safe,
+    items: g.tracks.filter(t => t.data && t.favorite).map(t => ({
+      enabled: t.enabled, title: t.name.trim() || `Song ${t.number}`, favorite: true,
+      uses: combined ? [...new Set(t.uses.map(u => u.slice(3)))] : exportUses(t),
+      primary_square_chan: t.psc, data: toBase64(exportData(t))
+    }))
+  })).filter(g => g.items.length);
+  if (!out.length) { $("exportnote").textContent = "There are no favorited tracks to export."; return; }
+  const exportMode = combined ? "z2" : mode.key;
+  const text = toPlayerJson5(out, exportMode);
+  const name = "NES music favorites.json5";
+  const saved = await saveFile(text, name);
+  if (!saved) { cancelled(() => download(new Blob([text], { type: "application/json" }), name)); return; }
+  const count = out.reduce((n, g) => n + g.items.length, 0);
+  $("exportnote").textContent = `Saved ${saved}: ${count} global favorite track(s) in ${out.length} game group(s).` + (FRAMED ? FRAMED_HINT : "");
 }));
 
 // Combined: the master for one game (only the tracks tagged for it).
@@ -3614,7 +3687,7 @@ $("exportCombined").addEventListener("click", () => exportGuard(async () => {
   const out = groups.map(g => ({
     title: g.title, author: g.author, primary_square_chan: 0, streaming_safe: g.safe,
     items: g.tracks.filter(t => t.data).map(t => ({ enabled: t.enabled, title: t.name.trim() || `Song ${t.number}`,
-      uses: [...new Set(t.uses.map(u => u.slice(3)))], primary_square_chan: t.psc, data: toBase64(exportData(t)) })),
+      favorite: !!t.favorite, uses: [...new Set(t.uses.map(u => u.slice(3)))], primary_square_chan: t.psc, data: toBase64(exportData(t)) })),
   })).filter(g => g.items.length);
   const text = toPlayerJson5(out, "z2");
   const name = "combined master (may not work).json5";
