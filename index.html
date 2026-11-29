@@ -182,9 +182,12 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
   <button id="normalize">Normalize volumes</button>
   <button id="findBuzzy" title="Ticks Smooth on the ticked tracks where over 10% of the pulse playing is fast volume flicker (what makes some tracks sound buzzy in the game)">Find buzzy tracks</button>
   <button id="tickEvery" title="Ticks every track in all games (tracks too big for the game stay off)">Tick all</button>
-  <span style="white-space:nowrap"><button id="untickRange" title="Unticks every ticked track whose length is in this range, in all games, so sound effects and jingles are easier to find">Untick tracks between</button>
-  <input type="number" id="untickFrom" value="15" min="0" max="1200" style="width:5em" aria-label="Shortest length to untick, in seconds"> and
-  <input type="number" id="untickTo" value="1200" min="0" max="1200" style="width:5em" aria-label="Longest length to untick, in seconds"> sec</span>
+  <button id="untickEvery" title="Unticks every track in all games">Untick all</button>
+  <span style="white-space:nowrap" title="By track length, in all games. Untick tracks between unticks the ones in the range. Tick only between also unticks every track outside it.">
+  <select id="rangeMode" aria-label="What to do with the length range"><option value="untick">Untick tracks between</option><option value="only">Tick only between</option></select>
+  <input type="number" id="rangeFrom" value="15" min="0" max="1200" style="width:5em" aria-label="Shortest length in the range, in seconds"> and
+  <input type="number" id="rangeTo" value="1200" min="0" max="1200" style="width:5em" aria-label="Longest length in the range, in seconds"> sec
+  <button id="rangeApply">Apply</button></span>
   <button id="collapseAll">Collapse all</button> <button id="expandAll">Expand all</button>
   <input type="search" id="search" placeholder="Search games and tracks…" style="min-width:16em">
   <button id="gameListBtn">Show game list</button>
@@ -2333,7 +2336,7 @@ function refreshButtons() {
   const any = allTracks().some(t => t.data);
   $("meta").hidden = $("tracks").hidden = $("exportbox").hidden = $("radiobox").hidden = !groups.length;
   fitNames();
-  $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = $("tickEvery").disabled = $("untickRange").disabled = busy > 0 || !any;
+  $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = $("tickEvery").disabled = $("untickEvery").disabled = $("rangeApply").disabled = busy > 0 || !any;
   updateRoomCheck();
 }
 
@@ -3425,26 +3428,40 @@ $("findBuzzy").addEventListener("click", async () => {
   setStatus(hits.length ? `Smooth ticked on ${hits.length} buzzy track(s): ${hits.join(", ")}. Untick Smooth on any you want back. Normalize again if you had already.`
                         : `No ticked track has much fast volume flicker (checked ${list.length}).`);
 });
-// Tick or untick many tracks at once, after asking.
-function setTicks(list, on, what) {
-  if (!confirm(`${on ? "Tick" : "Untick"} ${list.length} track(s)${what}? There is no undo.`)) return;
-  if (!on && list.includes(playing)) stop();
-  for (const t of list) { t.enabled = on; if (t.row) t.row.querySelector(".on").checked = on; }
-  for (const g of new Set(list.map(t => t.group))) { placeRows(g); showCount(g); }   // once per game, not per track
-  setStatus(`${on ? "Ticked" : "Unticked"} ${list.length} track(s)${what}.`);
+// Tick and untick many tracks at once, after asking.
+function setTicks(on, off, what) {
+  const count = (a, b) => [on.length && `${a} ${on.length}`, off.length && `${b} ${off.length}`].filter(Boolean).join(" and ") + " track(s)";
+  const ask = count("tick", "untick");
+  if (!confirm(`${ask[0].toUpperCase() + ask.slice(1)}${what}? There is no undo.`)) return;
+  if (off.includes(playing)) stop();
+  for (const [list, state] of [[on, true], [off, false]])
+    for (const t of list) { t.enabled = state; if (t.row) t.row.querySelector(".on").checked = state; }
+  for (const g of new Set([...on, ...off].map(t => t.group))) { placeRows(g); showCount(g); }   // once per game, not per track
+  setStatus(`Done: ${count("ticked", "unticked")}${what}.`);
 }
+const canTick = t => t.data && !t.enabled && !/too big/.test(t.notes || "");
 $("tickEvery").addEventListener("click", () => {
-  const list = allTracks().filter(t => t.data && !t.enabled && !/too big/.test(t.notes || ""));
-  if (!list.length) { setStatus("Every track that fits the game is already ticked."); return; }
-  setTicks(list, true, "");
+  const on = allTracks().filter(canTick);
+  if (!on.length) { setStatus("Every track that fits the game is already ticked."); return; }
+  setTicks(on, [], "");
 });
-$("untickRange").addEventListener("click", () => {
-  const from = $("untickFrom").valueAsNumber, to = $("untickTo").valueAsNumber;   // NaN when empty
+$("untickEvery").addEventListener("click", () => {
+  const off = allTracks().filter(t => t.data && t.enabled);
+  if (!off.length) { setStatus("No track is ticked."); return; }
+  setTicks([], off, "");
+});
+$("rangeApply").addEventListener("click", () => {
+  const from = $("rangeFrom").valueAsNumber, to = $("rangeTo").valueAsNumber;   // NaN when empty
   if (!(from >= 0 && to >= from)) { setStatus("Enter two lengths in seconds, the smaller one first.", true); return; }
-  const what = ` from ${from} to ${to} sec`;
-  const list = allTracks().filter(t => t.data && t.enabled && t.info.frames / FRAME_RATE >= from && t.info.frames / FRAME_RATE <= to);
-  if (!list.length) { setStatus(`No ticked track is${what}.`); return; }
-  setTicks(list, false, what);
+  const only = $("rangeMode").value === "only";
+  const inRange = t => t.info.frames / FRAME_RATE >= from && t.info.frames / FRAME_RATE <= to;
+  const tracks = allTracks().filter(t => t.data);
+  // an empty range must not untick the whole list
+  if (only && !tracks.some(inRange)) { setStatus(`No track is from ${from} to ${to} sec. Nothing changed.`); return; }
+  const on = only ? tracks.filter(t => canTick(t) && inRange(t)) : [];
+  const off = tracks.filter(t => t.enabled && inRange(t) !== only);
+  if (!on.length && !off.length) { setStatus(only ? `Only tracks from ${from} to ${to} sec are ticked already.` : `No ticked track is from ${from} to ${to} sec.`); return; }
+  setTicks(on, off, only ? `, leaving only tracks from ${from} to ${to} sec ticked` : ` from ${from} to ${to} sec`);
 });
 $("rescaleAnyway").addEventListener("click", () => normalizeAll(true));
 const BASS_FLOOR = 80;                              // same as the lowest Normalize cuts the lead and drums
