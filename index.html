@@ -181,6 +181,8 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
   <legend>2. Check tracks</legend>
   <button id="normalize">Normalize volumes</button>
   <button id="findBuzzy" title="Ticks Smooth on the ticked tracks where over 10% of the pulse playing is fast volume flicker (what makes some tracks sound buzzy in the game)">Find buzzy tracks</button>
+  <span style="white-space:nowrap"><button id="untickLong" title="Unticks every ticked track longer than this, in all games, so sound effects and jingles are easier to find">Untick tracks over</button>
+  <input type="number" id="untickSecs" value="15" min="1" max="900" style="width:5em" aria-label="Untick tracks longer than this many seconds"> sec</span>
   <button id="collapseAll">Collapse all</button> <button id="expandAll">Expand all</button>
   <input type="search" id="search" placeholder="Search games and tracks…" style="min-width:16em">
   <button id="gameListBtn">Show game list</button>
@@ -2329,7 +2331,7 @@ function refreshButtons() {
   const any = allTracks().some(t => t.data);
   $("meta").hidden = $("tracks").hidden = $("exportbox").hidden = $("radiobox").hidden = !groups.length;
   fitNames();
-  $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = busy > 0 || !any;
+  $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = $("untickLong").disabled = busy > 0 || !any;
   updateRoomCheck();
 }
 
@@ -3420,6 +3422,17 @@ $("findBuzzy").addEventListener("click", async () => {
   finally { busy--; refreshButtons(); }
   setStatus(hits.length ? `Smooth ticked on ${hits.length} buzzy track(s): ${hits.join(", ")}. Untick Smooth on any you want back. Normalize again if you had already.`
                         : `No ticked track has much fast volume flicker (checked ${list.length}).`);
+});
+$("untickLong").addEventListener("click", () => {
+  const limit = +$("untickSecs").value;
+  if (!(limit > 0)) { setStatus("Enter a length in seconds first.", true); return; }
+  const list = allTracks().filter(t => t.data && t.enabled && t.info.frames / FRAME_RATE > limit);
+  if (!list.length) { setStatus(`No ticked track is over ${limit} sec.`); return; }
+  if (!confirm(`Untick ${list.length} track(s) over ${limit} sec? There is no undo.`)) return;
+  if (list.includes(playing)) stop();
+  for (const t of list) { t.enabled = false; if (t.row) t.row.querySelector(".on").checked = false; }
+  for (const g of new Set(list.map(t => t.group))) { placeRows(g); showCount(g); }   // once per game, not per track
+  setStatus(`Unticked ${list.length} track(s) over ${limit} sec.`);
 });
 $("rescaleAnyway").addEventListener("click", () => normalizeAll(true));
 const BASS_FLOOR = 80;                              // same as the lowest Normalize cuts the lead and drums
