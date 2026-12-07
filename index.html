@@ -203,8 +203,8 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
   so tracks you add later match ones you normalized before. Tracks already within the Safety range of the target (±10% unless you change it) are within range and left exactly as they are,
   so normalizing a library again changes nothing. Lower the target to make everything quieter in the game (the tool remembers it).
   A track too quiet to reach the target is boosted only as far as it stays clean: until its loudest note is at full volume
-  (marked in Notes). Further than that, its fades get cut off. The triangle channel (often the bass) has no volume control on the NES,
-  so a track carried mostly by it can't get louder (or quieter).<br>
+  (marked in Notes). Further than that, its fades get cut off. For loud tracks carried by the triangle bass,
+  Normalize also sets a hardware <code>$4011</code> DMC bass bias (<code>dmc_bias</code> in the exported pack, used by DWR) so the bass and lead drop together to match the target level.<br>
   Converted tracks under 15 seconds (usually jingles and sound effects) start unticked: play them and tick the ones you want.<br>
   "Use for" picks where <span class="mRando"></span> may place each track. "Loop" repeats the track (from its
   loop point, or from the start for a track that normally plays once); unticked, it plays once and then goes silent. The tool also marks which pulse channel
@@ -1230,6 +1230,7 @@ function toPlayerJson5(groups, mode = "z1") {
       L.push(`\t\t\t\t\ttitle: ${s(it.title)},`);
       if (it.uses) L.push(`\t\t\t\t\tuses: ${s(it.uses)},`);
       if (it.primary_square_chan !== undefined) L.push(`\t\t\t\t\tprimary_square_chan: ${s(it.primary_square_chan)},`);
+      if (it.dmc_bias) L.push(`\t\t\t\t\tdmc_bias: ${s(it.dmc_bias)},`);
       L.push(`\t\t\t\t\tdata: ${s(it.data)}`, "\t\t\t\t},");
     }
     L.push("\t\t\t]", "\t\t},");
@@ -1340,7 +1341,8 @@ function songStates(song) {
 }
 
 // Render per-frame channel states to mono samples. Returns {samples, loopStartSec, endSec}.
-function renderAudio(track, frameRate, sampleRate) {
+// Optional dmc (0-127) models the NES $4011 DMC direct-load bias in the non-linear tnd mixer.
+function renderAudio(track, frameRate, sampleRate, dmc = 0) {
   const rows = track.states.map(a => a.map(s => [s]));
   const song = { frames: track.frames, loopStart: track.loopStart };
   const spf = sampleRate / frameRate;
@@ -1349,7 +1351,7 @@ function renderAudio(track, frameRate, sampleRate) {
   const DUTY = [[0, 1, 0, 0, 0, 0, 0, 0], [0, 1, 1, 0, 0, 0, 0, 0], [0, 1, 1, 1, 1, 0, 0, 0], [1, 0, 0, 1, 1, 1, 1, 1]];
   const TRI = []; for (let i = 15; i >= 0; i--) TRI.push(i); for (let i = 0; i < 16; i++) TRI.push(i);
   const ph = [0, 0, 0], cpuPerSample = CPU_HZ / sampleRate;
-  let triOut = 0, lfsr = 1, noiseAcc = 0, hp = 0, prevIn = 0, idx = 0;
+  let triOut = 0, lfsr = 1, noiseAcc = 0, hp = 0, prevIn = dmc ? 159.79 / (1 / (dmc / 22638) + 100) : 0, idx = 0;
   for (let f = 0; f < song.frames; f++) {
     const end = Math.min(total, Math.round((f + 1) * spf));
     const [p1, p2, tr, no] = rows.map(r => r[f][0]);
@@ -1369,7 +1371,7 @@ function renderAudio(track, frameRate, sampleRate) {
         noise = (lfsr & 1) ? 0 : no.vol;
       }
       const po = pulse ? 95.88 / (8128 / pulse + 100) : 0;
-      const tnd = (triOut || noise) ? 159.79 / (1 / (triOut / 8227 + noise / 12241) + 100) : 0;
+      const tnd = (triOut || noise || dmc) ? 159.79 / (1 / (triOut / 8227 + noise / 12241 + dmc / 22638) + 100) : 0;
       const x = po + tnd;
       hp = 0.996 * (hp + x - prevIn); prevIn = x;      // remove DC offset
       out[idx] = hp;
@@ -1828,14 +1830,14 @@ function tightenLoop(data) {
 
 // ------------------------------------------------------------------ loudness
 
-// How loud a track plays at a given volume %: RMS of its first pass (up to 3 minutes),
+// How loud a track plays at a given volume % (and optional $4011 DMC bias): RMS of its first pass (up to 3 minutes),
 // rendered at a low sample rate (plenty for a level measurement).
-function loudness(data, pct, only) {            // only: optional [bool x4] of channels to include
+function loudness(data, pct, only, dmc = 0) {     // only: optional [bool x4] of channels to include
   const info = ftPlay(scaleVolume(data, pct), Math.round(60.0988 * 180));
   const frames = Math.min(info.frames, info.states[0].length);
   if (!frames) return 0;
   const states = only ? info.states.map((s, i) => only[i] ? s : Array(frames).fill(null)) : info.states;
-  const r = renderAudio({ frames, loopStart: null, states }, 60.0988, 8000);
+  const r = renderAudio({ frames, loopStart: null, states }, 60.0988, 8000, dmc);
   // Loudness by ear, not by raw energy: bright (high) sounds seem louder than low ones. The level is
   // the flat RMS and the RMS above ~600 Hz blended in dB (0.44 / 0.56), which tracks an A-weighted
   // reading closely and costs one pass; LOUD_K keeps the scale where it was.
@@ -1846,19 +1848,80 @@ function loudness(data, pct, only) {            // only: optional [bool x4] of c
   return flat > 0 ? LOUD_K * Math.pow(flat, 0.44) * Math.pow(hi, 0.56) : 0;
 }
 const LOUD_K = 1.98;
+const levelKey = (pct, dmc = 0) => dmc ? `${pct}@${dmc}` : pct;
 
 // The volume % (5-300) that brings a track closest to `target` loudness. Louder % never
 // plays quieter, so a binary search works; volumes cap at 15, so some tracks can't reach it.
 const MIN_NORMALIZE = 5;
-function volumeFor(data, target, cache = new Map(), lowest = 80) {
-  return keepBass(data, volumeForRaw(data, target, cache), lowest);
+function volumeFor(data, target, cache = new Map(), lowest = 80, dmc = 0) {
+  return dmc ? volumeForRaw(data, target, cache, dmc) : keepBass(data, volumeForRaw(data, target, cache, 0), lowest);
 }
-function volumeForRaw(data, target, cache) {
-  const L = pct => { if (!cache.has(pct)) cache.set(pct, loudness(data, pct)); return cache.get(pct); };
+function volumeForRaw(data, target, cache, dmc = 0) {
+  const L = pct => { const k = levelKey(pct, dmc); if (!cache.has(k)) cache.set(k, loudness(data, pct, null, dmc)); return cache.get(k); };
   let lo = MIN_NORMALIZE, hi = 300;
   if (L(hi) <= target) return hi;
   if (L(lo) >= target) return lo;
   while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (L(mid) < target) lo = mid; else hi = mid; }
+  return Math.abs(L(lo) - target) <= Math.abs(L(hi) - target) ? lo : hi;
+}
+
+// $4011 DMC bias (0-127) that attenuates the NES triangle channel by linear gain g (<= 1.0) via the non-linear tnd mixer.
+function dmcForGain(g) {
+  if (g >= 0.995) return 0;
+  const base = 159.79 / (1 / (15 / 8227) + 100);
+  const triGain = d => {
+    const t0 = d ? 159.79 / (1 / (d / 22638) + 100) : 0;
+    const t15 = 159.79 / (1 / (15 / 8227 + d / 22638) + 100);
+    return (t15 - t0) / base;
+  };
+  let lo = 0, hi = 127;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (triGain(mid) > g) lo = mid + 1; else hi = mid; }
+  return lo;
+}
+
+// Joint hardware bass + volume leveler: for loud tracks with triangle bass, scales the triangle via $4011 DMC bias
+// and the pulse/noise channels via Vol % so the original lead-to-bass balance stays intact and every track hits target.
+function levelWithDmc(data, target, cache = new Map(), lowest = 80) {
+  const L = (pct, dmc) => { const k = levelKey(pct, dmc); if (!cache.has(k)) cache.set(k, loudness(data, pct, null, dmc)); return cache.get(k); };
+  const l100 = L(100, 0);
+  const hasBass = loudness(data, 100, [false, false, true, false], 0) > 0.01;
+  if (l100 <= target || !hasBass) {
+    return { vol: volumeForRaw(data, target, cache, 0), dmc: 0 };
+  }
+  let dmc0 = dmcForGain(target / l100);
+  const solveAt = d => {
+    const vol = volumeForRaw(data, target, cache, d);
+    return { vol, dmc: d, loud: L(vol, d) };
+  };
+  let best = solveAt(dmc0);
+  // If pulse vol would drop below `lowest` (80%) or still exceed target, increase $4011 bias to pull bass down further.
+  while (best.dmc < 127 && (best.vol < lowest || best.loud > target * 1.03)) {
+    const nextDmc = Math.min(127, best.dmc + 6);
+    const cand = solveAt(nextDmc);
+    if (cand.vol >= lowest && Math.abs(cand.loud - target) <= Math.abs(best.loud - target) * 1.2) { best = cand; break; }
+    if (Math.abs(cand.loud - target) < Math.abs(best.loud - target)) best = cand;
+    else break;
+  }
+  // Fine-tune dmc slightly around the matched value if integer pulse quantization leaves > 0.08 dB error.
+  if (Math.abs(20 * Math.log10((best.loud || 1e-9) / target)) > 0.08) {
+    const center = best.dmc;
+    for (const delta of [-4, -2, 2, 4, 6]) {
+      const d = Math.max(0, Math.min(127, center + delta));
+      if (d === center) continue;
+      const cand = solveAt(d);
+      if (cand.vol >= lowest && Math.abs(cand.loud - target) < Math.abs(best.loud - target)) best = cand;
+    }
+  }
+  return { vol: best.vol, dmc: best.dmc };
+}
+
+// Find a $4011 DMC bias (0-127) at fixed Vol % (no pulse rescaling, e.g. for already-normalized pack tracks).
+function dmcForFixedVol(data, target, pct = 100, cache = new Map()) {
+  const L = dmc => { const k = levelKey(pct, dmc); if (!cache.has(k)) cache.set(k, loudness(data, pct, null, dmc)); return cache.get(k); };
+  if (L(0) <= target) return 0;
+  if (L(127) >= target) return 127;
+  let lo = 0, hi = 127;
+  while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (L(mid) > target) lo = mid; else hi = mid; }
   return Math.abs(L(lo) - target) <= Math.abs(L(hi) - target) ? lo : hi;
 }
 
@@ -1890,7 +1953,9 @@ function leadToBass(data) {
 }
 const WORKER_FNS = {
   convertTrack, smoothTrack, flickerShare, loudness, peakVolume, leadToBass,
-  volumeFor: (data, target, entries, lowest) => { const cache = new Map(entries); const v = volumeFor(data, target, cache, lowest); return [v, [...cache]]; },
+  volumeFor: (data, target, entries, lowest, dmc = 0) => { const cache = new Map(entries); const v = volumeFor(data, target, cache, lowest, dmc); return [v, [...cache]]; },
+  levelWithDmc: (data, target, entries, lowest) => { const cache = new Map(entries); const r = levelWithDmc(data, target, cache, lowest); return [r.vol, r.dmc, [...cache]]; },
+  dmcForFixedVol: (data, target, pct, entries) => { const cache = new Map(entries); const d = dmcForFixedVol(data, target, pct, cache); return [d, [...cache]]; },
 };
 if (typeof WorkerGlobalScope !== "undefined" && typeof self !== "undefined" && self instanceof WorkerGlobalScope) {
   self.onmessage = e => {
@@ -2234,7 +2299,7 @@ function read7z(bytes) {
 
 
 if (typeof module !== "undefined") module.exports = { soundLoop,
-  tightenLoop, smoothTrack, flickerShare, leadToBass, convertTrack, WORKER_FNS, MIN_NORMALIZE, peakVolume, setLoop, parseNsfe, parseM3u, loudness, volumeFor,  guessMelody, GAME_MODES, useLabel, exportTags, BOTH_NAMES, detectMode, fitsBanks, scaleVolume,  loadFile, parseNsf, runSong, compileSong, toBase64, fromBase64, toPlayerJson5, readZip, renderAudio, songStates, expand, parseJson5, ftPlay, SongCompiler };
+  tightenLoop, smoothTrack, flickerShare, leadToBass, convertTrack, WORKER_FNS, MIN_NORMALIZE, peakVolume, setLoop, parseNsfe, parseM3u, loudness, volumeFor, dmcForGain, levelWithDmc, dmcForFixedVol, levelKey, guessMelody, GAME_MODES, useLabel, exportTags, BOTH_NAMES, detectMode, fitsBanks, scaleVolume, loadFile, parseNsf, runSong, compileSong, toBase64, fromBase64, toPlayerJson5, readZip, renderAudio, songStates, expand, parseJson5, ftPlay, SongCompiler };
 
 </script>
 <script>
@@ -2706,7 +2771,7 @@ async function reimportFromPack(bytes, fileName, re, myEpoch) {
         t.data = await moduleData(it.data);
         t.info = ftPlay(t.data, MAX_PREVIEW_FRAMES);
         t.endCmd = t.info.endCmd; t.loop = t.info.loopStart !== null;
-        t.vol = 100; t.volInput.value = 100; t.fromPack = false; t.levels = new Map(); t.fp = null;
+        t.vol = 100; t.dmc = 0; t.volInput.value = 100; t.fromPack = false; t.levels = new Map(); t.fp = null;
         t.notes = "";
         sizeCheck(t); showLevel(t);
       } catch (err) { t.notes = "could not read this track from the pack"; }
@@ -2741,7 +2806,7 @@ async function openJson5(bytes, fileName, myEpoch, dup = null) {
       setStatus(`${fileName}: reading track ${i + 1} of ${group.items.length}…`);
       await tick();
       const it = group.items[i];
-      const t = { number: i + 1, name: it.title || `Song ${i + 1}`, enabled: (it.enabled ?? group.enabled) !== false, vol: 100, fromPack: true,   // as ZORA/Z2R read it
+      const t = { number: i + 1, name: it.title || `Song ${i + 1}`, enabled: (it.enabled ?? group.enabled) !== false, vol: 100, dmc: Math.max(0, Math.min(127, Math.round(Number(it.dmc_bias) || 0))), fromPack: true,   // as ZORA/Z2R read it
                   uses: normalizeUses(it.uses, packGame), psc: it.primary_square_chan ?? group.primary_square_chan ?? 0 };
       try {
         t.data = await moduleData(it.data);
@@ -2882,7 +2947,7 @@ async function openRom(bytes, fileName, myEpoch, m3u, re = null, dup = null) {
     const i = order[k];
     if (myEpoch !== epoch) return;
     setStatus(`${fileName}: converting track ${k + 1} of ${order.length}…`);
-    const t = { number: i, name: names.get(i) || `Song ${i}`, enabled: true, vol: 100, uses: [], psc: 0 };
+    const t = { number: i, name: names.get(i) || `Song ${i}`, enabled: true, vol: 100, dmc: 0, uses: [], psc: 0 };
     try {
       const song = await pending[k];
       if (myEpoch !== epoch) return;
@@ -2986,11 +3051,12 @@ function sizeCheck(t) {
 
 // Level: how loud the track plays at its Vol %, against the normalize target. Shown per track,
 // and per file as "all tracks at target" / "n of m at target", so a pack's state is visible on load.
-// A track's loudness at a Vol %, measured in a worker and remembered.
-async function levelAt(t, pct) {
+// A track's loudness at a Vol % and $4011 DMC bias, measured in a worker and remembered.
+async function levelAt(t, pct, dmc = t.dmc || 0) {
   t.levels = t.levels || new Map();
-  if (!t.levels.has(pct)) t.levels.set(pct, await run("loudness", t.data, pct));
-  return t.levels.get(pct);
+  const k = levelKey(pct, dmc);
+  if (!t.levels.has(k)) t.levels.set(k, await run("loudness", t.data, pct, null, dmc));
+  return t.levels.get(k);
 }
 async function peakOf(t) {
   if (t.peak === undefined) t.peak = await run("peakVolume", t.data);
@@ -2999,13 +3065,14 @@ async function peakOf(t) {
 async function showLevel(t) {
   if (!t.levelCell) return;
   if (!t.data || !t.info.frames) { t.levelCell.textContent = ""; return; }
-  const vol = t.vol;
-  const diff = await levelAt(t, vol) / targetLoudness() - 1;
+  const vol = t.vol, dmc = t.dmc || 0;
+  const cur = await levelAt(t, vol, dmc);
+  const diff = cur / targetLoudness() - 1;
   // too quiet even at the loudest Vol %: as normalized as it can be (Normalize leaves these alone)
-  if (diff < -NORMALIZE_TOLERANCE) await levelAt(t, 300);
+  if (diff < -NORMALIZE_TOLERANCE) await levelAt(t, 300, dmc);
   await peakOf(t);
-  if (t.vol !== vol) return;                       // changed meanwhile: a newer call shows it
-  const maxed = diff < -NORMALIZE_TOLERANCE && t.levels.get(300) < targetLoudness() * (1 - NORMALIZE_TOLERANCE) && t.vol >= t.peak;
+  if (t.vol !== vol || (t.dmc || 0) !== dmc) return; // changed meanwhile: a newer call shows it
+  const maxed = diff < -NORMALIZE_TOLERANCE && t.levels.get(levelKey(300, dmc)) < targetLoudness() * (1 - NORMALIZE_TOLERANCE) && t.vol >= t.peak;
   t.onTarget = Math.abs(diff) <= NORMALIZE_TOLERANCE;
   t.maxed = maxed;
   t.atTarget = t.onTarget || maxed;
@@ -3021,7 +3088,7 @@ async function showLevel(t) {
   const span = document.createElement("span"); span.textContent = text; if (warn) span.className = "lv " + warn;
   t.lvWarn = warn;
   t.levelCell.append(span);
-  t.levelCell.title = `Loudness ${absText} (RMS, 0 dB = full scale); ${dbText} from the target (${(20 * Math.log10(targetLoudness())).toFixed(1).replace("-", "−")} dB).`;
+  t.levelCell.title = `Loudness ${absText} (RMS, 0 dB = full scale); ${dbText} from the target (${(20 * Math.log10(targetLoudness())).toFixed(1).replace("-", "−")} dB)` + (dmc ? `; $4011 bass bias = ${dmc}.` : ".");
   showGroupLevel(t.group);
 }
 function showGroupLevel(g) {
@@ -3246,22 +3313,22 @@ const exportData = t => {
   return setLoop(scaleVolume(sm ? sm.data : t.data, effectiveVolume(t)), sm ? sm.endCmd : t.endCmd, t.loop);
 };
 
-// The gain that brings a track (already measured at this Vol %) to the target loudness: at most 12 dB down or 9.5 dB up.
-const evenGain = (t, vol) => { const L = t.levels && t.levels.get(vol); return L > 0 ? Math.max(0.25, Math.min(3, targetLoudness() / L)) : 1; };
+// The gain that brings a track (already measured at this Vol % and $4011 bias) to the target loudness: at most 12 dB down or 9.5 dB up.
+const evenGain = (t, vol) => { const L = t.levels && t.levels.get(levelKey(vol, t.dmc || 0)); return L > 0 ? Math.max(0.25, Math.min(3, targetLoudness() / L)) : 1; };
 
-// Preview plays the exported data itself (at the track's volume), so what you hear is what you export.
+// Preview plays the exported data itself (at the track's volume and $4011 bias), so what you hear is what you export.
 function play(t) {
   stop();
   if (!audio) audio = new (window.AudioContext || window.webkitAudioContext)();
   audio.resume();
-  const vol = effectiveVolume(t);
-  if (!t.buffer || t.bufferVolume !== vol || t.bufferLoop !== t.loop || t.bufferSmooth !== !!t.smooth) {
+  const vol = effectiveVolume(t), dmc = t.dmc || 0;
+  if (!t.buffer || t.bufferVolume !== vol || t.bufferDmc !== dmc || t.bufferLoop !== t.loop || t.bufferSmooth !== !!t.smooth) {
     const info = ftPlay(exportData(t), MAX_PREVIEW_FRAMES);
-    const r = renderAudio(info, FRAME_RATE, audio.sampleRate);
+    const r = renderAudio(info, FRAME_RATE, audio.sampleRate, dmc);
     t.buffer = audio.createBuffer(1, r.samples.length, audio.sampleRate);
     t.buffer.getChannelData(0).set(r.samples);
     t.loop = r.loopStartSec != null ? [r.loopStartSec, r.endSec] : null;
-    t.bufferVolume = vol; t.bufferLoop = t.loop; t.bufferSmooth = !!t.smooth;
+    t.bufferVolume = vol; t.bufferDmc = dmc; t.bufferLoop = t.loop; t.bufferSmooth = !!t.smooth;
   }
   const src = audio.createBufferSource();
   src.buffer = t.buffer;
@@ -3471,58 +3538,72 @@ async function normalizeAll(rescalePack) {
   if (!list.length) return;
   const target = targetLoudness();
   // Tracks from a JSON5 pack were normalized before: their data is already rescaled, and every rescale
-  // loses a little (volumes are whole steps 0-15). Within range they're left alone; too loud (say, after
-  // the target was lowered) they'd be rescaled again, so ask first.
+  // loses a little (volumes are whole steps 0-15). Within range they're left alone; if $4011 bass leveling
+  // alone (without changing pulse volumes) brings a loud pack track into range, apply it cleanly with zero
+  // quality loss; otherwise ask before rescaling pulse bytes again.
   setStatus("Measuring tracks…");
-  await Promise.all(list.map(t => levelAt(t, 100)));
-  const again = list.filter(t => t.fromPack && t.vol === 100 && t.levels.get(100) > target * (1 + NORMALIZE_TOLERANCE));
+  await Promise.all(list.map(t => levelAt(t, 100, t.dmc || 0)));
+  const againAll = list.filter(t => t.fromPack && t.vol === 100 && t.levels.get(levelKey(100, t.dmc || 0)) > target * (1 + NORMALIZE_TOLERANCE));
+  const dmcOnlyFixed = [];
+  const again = [];
+  for (const t of againAll) {
+    const [d, entries] = await run("dmcForFixedVol", t.data, target, 100, [...(t.levels || [])]);
+    t.levels = new Map(entries);
+    const lv = t.levels.get(levelKey(100, d));
+    if (d > 0 && Math.abs(lv / target - 1) <= NORMALIZE_TOLERANCE) {
+      t.dmc = d; t.vol = 100; t.volInput.value = 100;
+      dmcOnlyFixed.push(t);
+      await showLevel(t);
+      t.noteCell.textContent = [t.notes, `bass leveled ($4011=${t.dmc})`].filter(Boolean).join("; ");
+    } else {
+      again.push(t);
+    }
+  }
   // listed in red under the target (not rescaled unless asked): re-importing their games is better
   // lead/drums far quieter than the bass (turned down too far by earlier normalizing): can't be repaired
   const ratios = await Promise.all(list.map(t => t.fromPack ? run("leadToBass", t.data) : null));
-  const crushed = list.filter((t, i) => ratios[i] !== null && ratios[i] < 0.25);
-  // held by the bass: still louder than the target with the lead and drums at the floor, or the lead and drums alone
-  // are already at the target and only the bass (which can't be turned down) makes the track loud. Cutting them
-  // further would only lose quality, so they are left alone and not listed in red.
+  const crushed = list.filter((t, i) => ratios[i] !== null && ratios[i] < 0.25 && !dmcOnlyFixed.includes(t));
   const heldAtFloor = [];
-  for (const t of again) {
-    const hi = target * (1 + NORMALIZE_TOLERANCE);
-    if (await levelAt(t, BASS_FLOOR) > hi || await run("loudness", t.data, 100, [true, true, false, true]) <= hi) heldAtFloor.push(t);
-  }
-  for (const t of heldAtFloor) t.noteCell.textContent = [t.notes, `louder than the target because of its bass: left as it was (the bass can't be turned down, and cutting the lead and drums further would only lose quality)`].filter(Boolean).join("; ");
   const fixable = again.filter(t => !heldAtFloor.includes(t));
   const shown = rescalePack ? crushed : [...new Set([...fixable, ...crushed])];
-  const skipped = [...new Set([...shown, ...heldAtFloor])];
+  const skipped = [...new Set([...shown, ...heldAtFloor, ...dmcOnlyFixed])];
   showRescaleList(shown, crushed);
   const myEpoch = epoch;
   busy++; refreshButtons();
-  let capped = 0, kept = 0, done = 0;
+  let capped = 0, kept = 0, done = dmcOnlyFixed.length;
   const normOne = async t => {
-    if (Math.abs(await levelAt(t, 100) / target - 1) <= NORMALIZE_TOLERANCE) { t.vol = 100; kept++; }
+    const curDmc = t.dmc || 0;
+    if (Math.abs(await levelAt(t, 100, curDmc) / target - 1) <= NORMALIZE_TOLERANCE) { t.vol = 100; kept++; }
     else {
-      const [v, entries] = await run("volumeFor", t.data, target, [...t.levels], 80);
-      t.levels = new Map(entries); t.vol = v;
+      const [v, d, entries] = await run("levelWithDmc", t.data, target, [...(t.levels || [])], BASS_FLOOR);
+      t.levels = new Map(entries); t.vol = v; t.dmc = d;
       // too quiet to reach the target even boosted: boost it only as far as it stays clean (its loudest
       // note at full volume, nothing cut off). Pushing further flattens its fades, and would creep a little
       // more each time an exported pack is normalized again; the clean boost doesn't (next time it's 100%).
-      if (t.vol > 100 && t.levels.get(t.vol) < target * (1 - NORMALIZE_TOLERANCE)) {
+      if (t.dmc === 0 && t.vol > 100 && t.levels.get(levelKey(t.vol, 0)) < target * (1 - NORMALIZE_TOLERANCE)) {
         const pk = await peakOf(t);
-        await levelAt(t, pk);
-        t.vol = t.levels.get(pk) > t.levels.get(100) * 1.02 ? pk : 100;
+        await levelAt(t, pk, 0);
+        t.vol = t.levels.get(levelKey(pk, 0)) > t.levels.get(levelKey(100, 0)) * 1.02 ? pk : 100;
       }
       // a pack track that is too quiet already got its clean boost: never push it further (that would
       // flatten it a little more on every normalize)
-      if (t.fromPack && t.vol > 100) {
+      if (t.fromPack && t.dmc === 0 && t.vol > 100) {
         const pk = await peakOf(t);
         if (t.vol > pk) t.vol = pk;
       }
     }
     t.volInput.value = t.vol;
     await showLevel(t);
-    await levelAt(t, t.vol);
-    const short = t.levels.get(t.vol) < target * (1 - NORMALIZE_TOLERANCE);
+    const curLv = await levelAt(t, t.vol, t.dmc || 0);
+    const short = curLv < target * (1 - NORMALIZE_TOLERANCE);
     if (short) capped++;
-    const bassHeld = t.vol === BASS_FLOOR && t.levels.get(t.vol) > target * (1 + NORMALIZE_TOLERANCE);   // stopped by the floor
-    t.noteCell.textContent = [t.notes, bassHeld ? `louder than the target because of its bass: the lead and drums are already at the ${BASS_FLOOR}% floor` : "", short ? (t.vol > 100 ? "quieter than the target: boosted as far as it stays clean" : "quieter than the target: already as loud as it plays cleanly") : ""].filter(Boolean).join("; ");
+    const bassHeld = t.dmc === 127 && curLv > target * (1 + NORMALIZE_TOLERANCE);
+    t.noteCell.textContent = [
+      t.notes,
+      t.dmc > 0 ? `bass leveled ($4011=${t.dmc})` : "",
+      bassHeld ? `still louder than target even at max $4011=127` : "",
+      short ? (t.vol > 100 ? "quieter than the target: boosted as far as it stays clean" : "quieter than the target: already as loud as it plays cleanly") : ""
+    ].filter(Boolean).join("; ");
     setStatus(`Normalizing: ${++done} of ${list.length} tracks done…`);
   };
   // a few tracks at a time, one per worker
@@ -3533,22 +3614,26 @@ async function normalizeAll(rescalePack) {
   if (myEpoch !== epoch) return;
   busy--; refreshButtons();
   groups.forEach(showGroupLevel);
-  const quiet = list.filter(t => t.enabled && t.levels.get(t.vol) < target * (1 - NORMALIZE_TOLERANCE));
+  const curOf = t => t.levels.get(levelKey(t.vol, t.dmc || 0));
+  const quiet = list.filter(t => t.enabled && curOf(t) < target * (1 - NORMALIZE_TOLERANCE));
   const ticked = list.filter(t => t.enabled);
-  const heldByBass = ticked.filter(t => (t.vol === BASS_FLOOR || heldAtFloor.includes(t)) && t.levels.get(t.vol) > target * (1 + NORMALIZE_TOLERANCE));
-  const onTarget = ticked.filter(t => Math.abs(t.levels.get(t.vol) / target - 1) <= NORMALIZE_TOLERANCE).length;
+  const heldByBass = ticked.filter(t => (t.dmc === 127 || heldAtFloor.includes(t)) && curOf(t) > target * (1 + NORMALIZE_TOLERANCE));
+  const bassLeveled = ticked.filter(t => (t.dmc || 0) > 0).length;
+  const onTarget = ticked.filter(t => Math.abs(curOf(t) / target - 1) <= NORMALIZE_TOLERANCE).length;
   setStatus(`Normalized: ${onTarget} of ${ticked.length} ticked tracks are within range (${safetyText()} of the target).`
+    + (bassLeveled ? ` ${bassLeveled} used $4011 bass leveling.` : "")
     + (quiet.length ? ` ${quiet.length} can't get there (see the note under Target level).` : ""));
   // right under the target: the result for the ticked tracks, and which of them fall short
   $("normNote").hidden = !ticked.length;
   let text = onTarget === ticked.length ? `All ${ticked.length} ticked tracks are within range (${safetyText()} of the target) ✓`
     : `${onTarget} of ${ticked.length} ticked tracks are within range (${safetyText()} of the target).`;
+  if (bassLeveled) text += ` (${bassLeveled} leveled with hardware $4011 bass bias.)`;
   if (quiet.length) {
     const names = quiet.map(t => `${t.name.trim() || "Song " + t.number} (${t.group.title.trim() || "untitled"})`);
     text += ` ${quiet.length} can't get as loud as the target, even boosted as far as they stay clean: `
       + `${names.slice(0, 8).join(", ")}${names.length > 8 ? ` and ${names.length - 8} more` : ""}. Their Level and Notes say how far they got.`;
   }
-  if (heldByBass.length) text += ` ${heldByBass.length} stay louder than the target because of their bass (the bass can't be turned down; their lead and drums can't go below the ${BASS_FLOOR}% floor): ${heldByBass.slice(0, 6).map(t => t.name.trim() || "Song " + t.number).join(", ")}${heldByBass.length > 6 ? ` and ${heldByBass.length - 6} more` : ""}.`;
+  if (heldByBass.length) text += ` ${heldByBass.length} stay louder than the target even at max $4011=127: ${heldByBass.slice(0, 6).map(t => t.name.trim() || "Song " + t.number).join(", ")}${heldByBass.length > 6 ? ` and ${heldByBass.length - 6} more` : ""}.`;
   $("normNote").textContent = text;
 }
 
@@ -3608,14 +3693,14 @@ function buildExport(game = null, only = null) {
       items: g.tracks.filter(t => t.data && exportTags(t.uses, game).length).map(t => {
         const data = exportData(t);
         return { enabled: t.enabled && !(gm.bankRoom && data.length > gm.bankRoom), title: t.name.trim() || `Song ${t.number}`,
-          uses: exportTags(t.uses, game), primary_square_chan: t.psc, data: toBase64(data) };
+          uses: exportTags(t.uses, game), primary_square_chan: t.psc, ...(t.dmc ? { dmc_bias: t.dmc } : {}), data: toBase64(data) };
       }),
     })).filter(g => g.items.length);
   }
   return gs.map(g => ({
     title: g.title, author: g.author, primary_square_chan: mode.groupPsc, streaming_safe: g.safe,
     items: g.tracks.filter(t => t.data).map(t => ({ enabled: t.enabled, title: t.name.trim() || `Song ${t.number}`,
-      uses: exportUses(t), primary_square_chan: t.psc,
+      uses: exportUses(t), primary_square_chan: t.psc, ...(t.dmc ? { dmc_bias: t.dmc } : {}),
       data: toBase64(exportData(t)) })),
   })).filter(g => g.items.length);
 }
@@ -3656,7 +3741,7 @@ $("exportCombined").addEventListener("click", () => exportGuard(async () => {
   const out = groups.map(g => ({
     title: g.title, author: g.author, primary_square_chan: 0, streaming_safe: g.safe,
     items: g.tracks.filter(t => t.data).map(t => ({ enabled: t.enabled, title: t.name.trim() || `Song ${t.number}`,
-      uses: [...new Set(t.uses.map(u => u.slice(3)))], primary_square_chan: t.psc, data: toBase64(exportData(t)) })),
+      uses: [...new Set(t.uses.map(u => u.slice(3)))], primary_square_chan: t.psc, ...(t.dmc ? { dmc_bias: t.dmc } : {}), data: toBase64(exportData(t)) })),
   })).filter(g => g.items.length);
   const text = toPlayerJson5(out, "z2");
   const name = "combined master (may not work).json5";
