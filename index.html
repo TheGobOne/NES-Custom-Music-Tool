@@ -198,12 +198,11 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
   <button id="untickUntagged" title="Unticks every ticked track that has no Use for tag">Untick untagged</button>
   <div id="normNote" class="normnote" hidden></div>
   <details id="rescaleList" class="rescale" hidden><summary></summary><div class="rescaleBody"></div>
-    <label class="pick" title="Pick the folder with the original NSF / NSFe files (and their .m3u playlists). Only the games on this list are re-imported; their ticks and tags are kept.">Re-import these games from a folder <input type="file" id="rescaleFolder" webkitdirectory></label>
-    <button id="rescaleAnyway">Rescale them anyway</button></details>
+    <label class="pick" title="Pick the folder with the original NSF / NSFe files (and their .m3u playlists). Only the games on this list are re-imported; their ticks and tags are kept.">Re-import these games from a folder <input type="file" id="rescaleFolder" webkitdirectory></label></details>
   <details class="helpd"><summary>Show help</summary>
   <div class="hint">Normalize measures how loud each track plays and sets its Vol % so it reaches the target level: a fixed loudness,
   so tracks you add later match ones you normalized before. Tracks already within the Safety range of the target (±10% unless you change it) are within range and left exactly as they are,
-  so normalizing a library again changes nothing. Lower the target to make everything quieter in the game (the tool remembers it).
+  so normalizing a library again changes nothing. Tracks loaded from an exported pack are never rescaled a second time by Normalize (double-normalizing integer 0–15 volumes loses quality and can unbalance bass): if any pack tracks are outside the target range, they are listed in red so you can re-import just those games from their original files while keeping all ticks and tags. Lower the target to make everything quieter in the game (the tool remembers it).
   A track too quiet to reach the target is boosted only as far as it stays clean: until its loudest note is at full volume
   (marked in Notes). Further than that, its fades get cut off. The triangle channel (often the bass) has no volume control on the NES,
   so a track carried mostly by it can't get louder (or quieter).<br>
@@ -2326,8 +2325,8 @@ function fmt(sec) { const c = Math.round(sec * 100), m = Math.floor(c / 6000), s
 // that's hidden or behind others to one per second or even one per minute, which stalled converting.
 // A message to itself isn't slowed that way.
 const tick = () => new Promise(r => { const c = new MessageChannel(); c.port1.onmessage = () => { c.port1.close(); r(); }; c.port2.postMessage(0); });
-// Normalize target: a fixed loudness (RMS of the rendered track), -19 dB at 100%.
-const REFERENCE_LOUDNESS = 0.1122;                // -19 dB: balanced against the games' own sound effects
+// Normalize target: a fixed loudness (RMS of the rendered track), -20.5 dB at 100%.
+const REFERENCE_LOUDNESS = 0.0944;                // -20.5 dB: balanced against the games' own sound effects
 const targetLoudness = () => REFERENCE_LOUDNESS * Math.max(30, Math.min(150, +$("target").value || 100)) / 100;
 // Safety range: within ± this share of the target a track counts as within range (set on the page, remembered)
 let NORMALIZE_TOLERANCE = 0.10;
@@ -3095,6 +3094,7 @@ function addRow(g, t) {
     finally { box.disabled = false; }
   });
   t.volInput = tr.querySelector(".vol");
+  if (t.fromPack) t.volInput.title = "Loaded from an exported pack. Changing Vol % rescales it again; re-import the game from its original NSF to avoid double-normalizing.";
   t.volInput.addEventListener("change", () => {
     t.vol = Math.max(5, Math.min(300, Math.round(+t.volInput.value || 100))); t.volInput.value = t.vol;
     showLevel(t);
@@ -3408,7 +3408,7 @@ $("pvol").addEventListener("input", () => {
   try { localStorage.setItem("nesMusicPreviewVolume", $("pvol").value); } catch (e) {}
 });
 
-$("normalize").addEventListener("click", () => normalizeAll(false));
+$("normalize").addEventListener("click", () => normalizeAll());
 // Smooth on for every ticked track whose pulse playing is mostly volume flicker
 const FLICKER_AUTO = 0.10;
 $("findBuzzy").addEventListener("click", async () => {
@@ -3474,39 +3474,57 @@ $("rangeApply").addEventListener("click", () => {
   if (!on.length && !off.length) { setStatus(only ? `Only tracks from ${from} to ${to} sec are ticked already.` : `No ticked track is from ${from} to ${to} sec.`); return; }
   setTicks(on, off, only ? `, leaving only tracks from ${from} to ${to} sec ticked` : ` from ${from} to ${to} sec`);
 });
-$("rescaleAnyway").addEventListener("click", () => normalizeAll(true));
 const BASS_FLOOR = 80;                              // same as the lowest Normalize cuts the lead and drums
-async function normalizeAll(rescalePack) {
+async function normalizeAll() {
   stop();
   const list = allTracks().filter(t => t.data && t.info.frames);
   if (!list.length) return;
   const target = targetLoudness();
-  // Tracks from a JSON5 pack were normalized before: their data is already rescaled, and every rescale
-  // loses a little (volumes are whole steps 0-15). Within range they're left alone; too loud (say, after
-  // the target was lowered) they'd be rescaled again, so ask first.
+  const hi = target * (1 + NORMALIZE_TOLERANCE), lo = target * (1 - NORMALIZE_TOLERANCE);
+  // Tracks from a JSON5 pack were already exported once: rescaling integer 0-15 volumes a second time
+  // loses dynamics and can unbalance bass. Normalize never rescales pack tracks — any that fall outside
+  // the target range (too loud or too quiet with headroom) or were crushed earlier are listed in red so
+  // their games can be re-imported cleanly from the original NSF / NSFe files.
   setStatus("Measuring tracks…");
   await Promise.all(list.map(t => levelAt(t, 100)));
-  const again = list.filter(t => t.fromPack && t.vol === 100 && t.levels.get(100) > target * (1 + NORMALIZE_TOLERANCE));
-  // listed in red under the target (not rescaled unless asked): re-importing their games is better
-  // lead/drums far quieter than the bass (turned down too far by earlier normalizing): can't be repaired
+  const packTracks = list.filter(t => t.fromPack);
   const ratios = await Promise.all(list.map(t => t.fromPack ? run("leadToBass", t.data) : null));
   const crushed = list.filter((t, i) => ratios[i] !== null && ratios[i] < 0.25);
-  // held by the bass: still louder than the target with the lead and drums at the floor, or the lead and drums alone
-  // are already at the target and only the bass (which can't be turned down) makes the track loud. Cutting them
-  // further would only lose quality, so they are left alone and not listed in red.
-  const heldAtFloor = [];
-  for (const t of again) {
-    const hi = target * (1 + NORMALIZE_TOLERANCE);
-    if (await levelAt(t, BASS_FLOOR) > hi || await run("loudness", t.data, 100, [true, true, false, true]) <= hi) heldAtFloor.push(t);
+  const heldAtFloor = [], packBlocked = [], packQuietMaxed = [];
+  for (const t of packTracks) {
+    if (t.vol !== 100) await levelAt(t, t.vol);
+    const lv = t.levels.get(100);
+    if (crushed.includes(t)) {
+      await showLevel(t);
+      continue;
+    }
+    if (lv > hi) {
+      // held by the bass: still louder than the target at the floor, or lead+drums alone are already within target.
+      if (await levelAt(t, BASS_FLOOR) > hi || await run("loudness", t.data, 100, [true, true, false, true]) <= hi) {
+        heldAtFloor.push(t);
+        t.noteCell.textContent = [t.notes, `louder than the target because of its bass: left as it was (the bass can't be turned down, and cutting the lead and drums further would only lose quality)`].filter(Boolean).join("; ");
+      } else {
+        packBlocked.push(t);
+      }
+    } else if (lv < lo) {
+      const pk = await peakOf(t);
+      await levelAt(t, pk);
+      if (pk > 100 && t.levels.get(pk) > lv * 1.02) packBlocked.push(t);
+      else {
+        packQuietMaxed.push(t);
+        t.noteCell.textContent = [t.notes, "quieter than the target: already as loud as it plays cleanly"].filter(Boolean).join("; ");
+      }
+    } else {
+      t.noteCell.textContent = t.notes || "";
+    }
+    await showLevel(t);
   }
-  for (const t of heldAtFloor) t.noteCell.textContent = [t.notes, `louder than the target because of its bass: left as it was (the bass can't be turned down, and cutting the lead and drums further would only lose quality)`].filter(Boolean).join("; ");
-  const fixable = again.filter(t => !heldAtFloor.includes(t));
-  const shown = rescalePack ? crushed : [...new Set([...fixable, ...crushed])];
-  const skipped = [...new Set([...shown, ...heldAtFloor])];
+  const shown = [...new Set([...packBlocked, ...crushed])];
   showRescaleList(shown, crushed);
   const myEpoch = epoch;
   busy++; refreshButtons();
   let capped = 0, kept = 0, done = 0;
+  const fresh = list.filter(t => !t.fromPack);
   const normOne = async t => {
     if (Math.abs(await levelAt(t, 100) / target - 1) <= NORMALIZE_TOLERANCE) { t.vol = 100; kept++; }
     else {
@@ -3515,40 +3533,36 @@ async function normalizeAll(rescalePack) {
       // too quiet to reach the target even boosted: boost it only as far as it stays clean (its loudest
       // note at full volume, nothing cut off). Pushing further flattens its fades, and would creep a little
       // more each time an exported pack is normalized again; the clean boost doesn't (next time it's 100%).
-      if (t.vol > 100 && t.levels.get(t.vol) < target * (1 - NORMALIZE_TOLERANCE)) {
+      if (t.vol > 100 && t.levels.get(t.vol) < lo) {
         const pk = await peakOf(t);
         await levelAt(t, pk);
         t.vol = t.levels.get(pk) > t.levels.get(100) * 1.02 ? pk : 100;
-      }
-      // a pack track that is too quiet already got its clean boost: never push it further (that would
-      // flatten it a little more on every normalize)
-      if (t.fromPack && t.vol > 100) {
-        const pk = await peakOf(t);
-        if (t.vol > pk) t.vol = pk;
       }
     }
     t.volInput.value = t.vol;
     await showLevel(t);
     await levelAt(t, t.vol);
-    const short = t.levels.get(t.vol) < target * (1 - NORMALIZE_TOLERANCE);
+    const short = t.levels.get(t.vol) < lo;
     if (short) capped++;
-    const bassHeld = t.vol === BASS_FLOOR && t.levels.get(t.vol) > target * (1 + NORMALIZE_TOLERANCE);   // stopped by the floor
+    const bassHeld = t.vol === BASS_FLOOR && t.levels.get(t.vol) > hi;   // stopped by the floor
     t.noteCell.textContent = [t.notes, bassHeld ? `louder than the target because of its bass: the lead and drums are already at the ${BASS_FLOOR}% floor` : "", short ? (t.vol > 100 ? "quieter than the target: boosted as far as it stays clean" : "quieter than the target: already as loud as it plays cleanly") : ""].filter(Boolean).join("; ");
-    setStatus(`Normalizing: ${++done} of ${list.length} tracks done…`);
+    setStatus(`Normalizing: ${++done} of ${fresh.length} new tracks done…`);
   };
-  // a few tracks at a time, one per worker
-  const queue = list.filter(t => !skipped.includes(t));
+  // a few tracks at a time, one per worker (never rescale loaded pack tracks)
+  const queue = [...fresh];
   await Promise.all(Array.from({ length: Math.max(1, pool.length) }, async () => {
     while (queue.length && myEpoch === epoch) await normOne(queue.shift());
   }));
   if (myEpoch !== epoch) return;
   busy--; refreshButtons();
   groups.forEach(showGroupLevel);
-  const quiet = list.filter(t => t.enabled && t.levels.get(t.vol) < target * (1 - NORMALIZE_TOLERANCE));
+  const quiet = list.filter(t => t.enabled && !shown.includes(t) && t.levels.get(t.vol) < lo);
   const ticked = list.filter(t => t.enabled);
-  const heldByBass = ticked.filter(t => (t.vol === BASS_FLOOR || heldAtFloor.includes(t)) && t.levels.get(t.vol) > target * (1 + NORMALIZE_TOLERANCE));
+  const heldByBass = ticked.filter(t => (t.vol === BASS_FLOOR || heldAtFloor.includes(t)) && t.levels.get(t.vol) > hi);
   const onTarget = ticked.filter(t => Math.abs(t.levels.get(t.vol) / target - 1) <= NORMALIZE_TOLERANCE).length;
+  const blockedTicked = shown.filter(t => t.enabled).length;
   setStatus(`Normalized: ${onTarget} of ${ticked.length} ticked tracks are within range (${safetyText()} of the target).`
+    + (blockedTicked ? ` ${blockedTicked} pack track(s) skipped to avoid double-normalizing (re-import from raw to re-level).` : "")
     + (quiet.length ? ` ${quiet.length} can't get there (see the note under Target level).` : ""));
   // right under the target: the result for the ticked tracks, and which of them fall short
   $("normNote").hidden = !ticked.length;
@@ -3579,11 +3593,11 @@ function showRescaleList(tracks, crushed = []) {
   const byGame = new Map();
   for (const t of tracks) { if (!byGame.has(t.group)) byGame.set(t.group, []); byGame.get(t.group).push(t); }
   const nBad = tracks.filter(t => crushed.includes(t)).length;
-  box.querySelector("summary").textContent = `⚠ ${tracks.length} ticked track(s) from a loaded pack weren't normalized: `
+  box.querySelector("summary").textContent = `⚠ ${tracks.length} ticked track(s) from a loaded pack were skipped to prevent double-normalizing: `
     + (nBad ? `${nBad} have lead/drums far quieter than the bass (turned down too far before; the bass can't be turned down)`
-      + (nBad < tracks.length ? ", and the rest are louder than the target and already rescaled once. " : ". ")
-      : "they're louder than the target and already rescaled once (each rescale loses a little quality). ")
-    + `Re-import these ${byGame.size} game(s) for the best sound.`;
+      + (nBad < tracks.length ? ", and the rest are outside the target range. " : ". ")
+      : "they are outside the target range and were already exported once. ")
+    + `Re-import these ${byGame.size} game(s) from their original files to normalize cleanly.`;
   const body = box.querySelector(".rescaleBody");
   body.textContent = "";
   for (const [g, ts] of byGame) {
@@ -3592,7 +3606,11 @@ function showRescaleList(tracks, crushed = []) {
     for (const t of ts) { const li = document.createElement("li"); li.textContent = t.name.trim() || `Song ${t.number}`; ul.append(li); }
     body.append(head, ul);
   }
-  for (const t of tracks) t.noteCell.textContent = [t.notes, crushed.includes(t) ? "not normalized: lead/drums far too quiet next to the bass; re-import this game" : "not normalized: louder than the target; re-import this game"].filter(Boolean).join("; ");
+  for (const t of tracks) {
+    const lv = t.levels && t.levels.get(100);
+    const dir = lv && lv < targetLoudness() ? "quieter than the target" : "louder than the target";
+    t.noteCell.textContent = [t.notes, crushed.includes(t) ? "not normalized: lead/drums far too quiet next to the bass; re-import this game" : `not normalized (double-normalize guard): ${dir}; re-import this game`].filter(Boolean).join("; ");
+  }
 }
 
 // Saving still works with ticked tracks that have no "Use for" tag (the radio doesn't need tags), but the
