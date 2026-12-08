@@ -195,6 +195,7 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
   <div id="gameList" class="gamelist" hidden></div>
   <label>Target level <input type="number" id="target" value="100" min="30" max="150" step="5"> %</label>
   <label title="How far from the target a track may be and still count as within range (Normalize leaves those alone)">Safety range ± <input type="number" id="safety" value="10" min="1" max="50" step="1"> %</label>
+  <button id="untickUntagged" title="Unticks every ticked track that has no Use for tag">Untick untagged</button>
   <div id="normNote" class="normnote" hidden></div>
   <details id="rescaleList" class="rescale" hidden><summary></summary><div class="rescaleBody"></div>
     <label class="pick" title="Pick the folder with the original NSF / NSFe files (and their .m3u playlists). Only the games on this list are re-imported; their ticks and tags are kept.">Re-import these games from a folder <input type="file" id="rescaleFolder" webkitdirectory></label>
@@ -2402,7 +2403,7 @@ function refreshButtons() {
   const any = allTracks().some(t => t.data);
   $("meta").hidden = $("tracks").hidden = $("exportbox").hidden = $("radiobox").hidden = !groups.length;
   fitNames();
-  $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = $("tickEvery").disabled = $("untickEvery").disabled = $("rangeApply").disabled = busy > 0 || !any;
+  $("export").disabled = $("exportEach").disabled = $("exportZora").disabled = $("exportZ2r").disabled = $("exportDwr").disabled = $("exportCombined").disabled = $("normalize").disabled = $("tickEvery").disabled = $("untickEvery").disabled = $("untickUntagged").disabled = $("rangeApply").disabled = busy > 0 || !any;
   updateRoomCheck();
 }
 
@@ -3521,6 +3522,11 @@ $("untickEvery").addEventListener("click", () => {
   const off = allTracks().filter(t => t.data && t.enabled);
   if (!off.length) { setStatus("No track is ticked."); return; }
   setTicks([], off, "");
+});
+$("untickUntagged").addEventListener("click", () => {
+  const off = allTracks().filter(t => t.data && t.enabled && !(t.uses && t.uses.length));
+  if (!off.length) { setStatus("Every ticked track already has a tag."); return; }
+  setTicks([], off, " with no tag");
 });
 $("rangeApply").addEventListener("click", () => {
   const from = $("rangeFrom").valueAsNumber, to = $("rangeTo").valueAsNumber;   // NaN when empty
