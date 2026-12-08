@@ -13,6 +13,7 @@
   h1 svg { width: 40px; height: 40px; flex: none; }
   fieldset { border: 1px solid var(--line); border-radius: 6px; margin: 0 0 16px; padding: 10px 12px; }
   legend { font-weight: 600; padding: 0 4px; }
+  legend .note { font-weight: 400; }
   label { margin-right: 14px; white-space: nowrap; }
   input[type=text] { width: 220px; }
   input[type=number] { width: 64px; }
@@ -178,7 +179,7 @@ Everything runs in this page; nothing is uploaded anywhere. <button id="changeGa
 </fieldset>
 
 <fieldset id="meta" hidden>
-  <legend>2. Check tracks</legend>
+  <legend>2. Check tracks<span id="trackTotal" class="note"></span></legend>
   <button id="normalize">Normalize volumes</button>
   <button id="findBuzzy" title="Ticks Smooth on the ticked tracks where over 10% of the pulse playing is fast volume flicker (what makes some tracks sound buzzy in the game)">Find buzzy tracks</button>
   <button id="tickEvery" title="Ticks every track in all games (tracks too big for the game stay off)">Tick all</button>
@@ -3293,8 +3294,12 @@ function roomCheckText(cfg, tracks) {
 }
 function updateRoomCheck() {
   updateCoverage();
+  const ok = allTracks().filter(t => t.data);
+  const ticked = ok.filter(t => t.enabled);
+  $("trackTotal").textContent = ok.length
+    ? ` · ${groups.length} game${groups.length === 1 ? "" : "s"}, ${ok.length} track${ok.length === 1 ? "" : "s"} (${ticked.length} on)`
+    : "";
   const combined = mode.key === "combined";
-  const ticked = allTracks().filter(t => t.data && t.enabled);
   $("roomcheck").textContent = (combined ? COMBINED_GAMES : [mode.key]).filter(k => GAME_MODES[k].songsPerSeed).map(k =>
     roomCheckText(GAME_MODES[k], ticked.map(t => ({ data: t.data, tags: combined ? exportTags(t.uses, k) : t.uses })).filter(t => t.tags.length)))
     .filter(Boolean).join("\n");
