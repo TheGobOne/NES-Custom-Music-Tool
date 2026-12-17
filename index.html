@@ -1449,10 +1449,20 @@ function fromBase64(s) {
 }
 
 // ------------------------------------------------------------------ FamiTracker data playback
-// Plays FamiTracker binary music data (2A03 channels) the way the FT driver does and
-// returns per-frame channel states. Covers what NES rips use: instruments with volume,
-// arpeggio, pitch, hi-pitch and duty sequences; volume column; Pxx, Vxx, Sxx, Bxx,
-// Dxx, Cxx, speed/tempo. Other effects are read and skipped.
+// Plays FamiTracker binary music data (2A03 channels) the way lozft (Quantam's ZORA music
+// driver, built on zeta0134's bhop) does and returns per-frame channel states.
+// Covers instruments with volume, arpeggio, pitch and duty sequences; volume column;
+// Pxx, Vxx, Sxx, Axy, Bxx, Dxx, Cxx, speed/tempo and grooves (Oxx). Other effects are
+// read and skipped. Where lozft differs from FamiTracker, this follows lozft, since the
+// preview should sound like the game:
+// - hi-pitch sequences are loaded but never run;
+// - an Fxx speed change does not end a running groove (the groove sets the speed again
+//   after every row);
+// - notes come from lozft's 128-entry period table: the lowest notes stop at $7FF and
+//   notes above B-7 (such as 0CC echo-buffer notes, $70-$7D) get periods under 8, which
+//   the 2A03 silences;
+// - the triangle is silent while its volume sequence is at 0;
+// - Dxx skips the rows it passes over without running their commands.
 
 const FT_CMDS = ["instrument", "hold", "set_duration", "reset_duration", "speed", "tempo",
   "jump", "skip", "halt", "volume", "clear", "portaup", "portadown", "portamento",
@@ -1467,11 +1477,29 @@ function ftVolume(col, seq) {
   return col * seq < 15 ? 1 : Math.floor(col * seq / 15);
 }
 
+// lozft's note periods, indexed by the note byte (1 = C-0): PERIODS capped at $7FF, then
+// the notes above B-7 that its table goes on to.
+const FT_PERIODS = [0x7FF, ...PERIODS.map(p => Math.min(p, 0x7FF)),
+  12, 12, 11, 10, 10, 9, 8, 8, 7, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1];
+const ftPeriod = n => FT_PERIODS[Math.max(0, Math.min(127, n))];
+
 function ftPlay(b, maxFrames, followLoop = false) {
   const w = o => b[o] | b[o + 1] << 8;
-  const songHdr = w(w(0)), instList = w(2);
+  const songHdr = w(w(0)), instList = w(2), grooveList = w(8);
   const frameList = w(songHdr), nframes = b[songHdr + 2], plen = b[songHdr + 3] || 256;
-  let speed = b[songHdr + 4] || 1, tempo = b[songHdr + 5] || 150;
+  let speed = b[songHdr + 4], tempo = b[songHdr + 5] || 150;
+  // Grooves: the list holds each groove's speeds, ended by 0 (and a byte FamiTracker reads,
+  // lozft doesn't). A groove command or the song header gives a position in it; 0 is off.
+  let grooveIndex = b[songHdr + 6], groovePos = grooveIndex;
+  const updateGroove = () => {                       // lozft's update_groove, after every row
+    if (!grooveIndex) return;
+    let v = b[grooveList + groovePos];
+    if (!v) { groovePos = grooveIndex; v = b[grooveList + groovePos]; }
+    groovePos++;
+    speed = v || 1;
+  };
+  if (!speed && !grooveIndex) speed = 1;
+  updateGroove(); groovePos = grooveIndex;           // the first row plays the first speed again
   const frames = []; for (let f = 0; f < nframes; f++) { const fp = w(frameList + 2 * f); frames.push([0, 1, 2, 3, 4].map(c => w(fp + 2 * c))); }
   // instruments
   const insts = [];
@@ -1489,7 +1517,8 @@ function ftPlay(b, maxFrames, followLoop = false) {
   }
   const ch = [0, 1, 2, 3, 4].map(() => ({ pos: 0, wait: 0, fixed: null, note: 0, base: 0, period: 0, fine: 0x80, col: 15, duty: 0,
     inst: 0, seqPos: {}, seqVal: { volume: 15, duty: null }, cut: 0, released: false,
-    arp: 0, arpRel: 0, arpEnded: false, arpSeqOn: false, arpStep: 0, vib: 0, vibPhase: 0, port: 0, portOff: 0, slide: null, slideCur: 0, delay: 0, late: false }));
+    arp: 0, arpRel: 0, arpEnded: false, arpSeqOn: false, arpStep: 0, vib: 0, vibPhase: 0, port: 0, portOff: 0, slide: null, slideCur: 0, delay: 0, late: false,
+    volSlide: 0, volAcc: 0 }));
   const out = [[], [], [], []];
   let frame = 0, row = 0, accum = 0, loopStart = null, endFrame = null, endCmd = null;
   const firstPlayed = new Map();          // frame-list index -> output frame it first started
@@ -1498,23 +1527,25 @@ function ftPlay(b, maxFrames, followLoop = false) {
   const sb = v => v < 128 ? v : v - 256;
   const trigger = (st, c, n) => {
     st.note = n; st.released = false;
-    if (c === 3) st.base = n; else st.base = PERIODS[Math.min(n, 96) - 1];
+    if (c === 3) st.base = n; else st.base = ftPeriod(n);
     st.period = st.base; st.arpRel = 0; st.arpEnded = false; st.arpSeqOn = false; st.portOff = 0; st.slideCur = st.base; st.vibPhase = 0; st.arpStep = 0;
     if (st.slide) { if (st.slide.fresh) { st.slide.fresh = false; st.slide.target = null; } else st.slide = null; }   // a slide lasts for one note
     for (const k in insts[st.inst] || {}) st.seqPos[k] = 0;
   };
-  const readRow = () => {
+  // skip: a row Dxx passes over. lozft reads past its commands without running them,
+  // keeping only the duration ones, and plays no note.
+  const readRow = (skip = false) => {
     let flow = null;
     const readChannel = c => {
       const st = ch[c];
       for (let guard = 0; guard < 64; guard++) {
         const v = b[st.pos++];
-        if (v >= 0xF0) st.col = v & 15;
-        else if (v >= 0xE0) st.inst = v & 15;
+        if (v >= 0xE0) { if (!skip) { if (v >= 0xF0) st.col = v & 15; else st.inst = v & 15; } }
         else if (v >= 0x80) {
           const name = FT_CMDS[v - 0x80] || "unknown";
           const p = FT_NO_PARAM.has(name) ? null : b[st.pos++];
           if (FT_TWO_PARAMS.has(name)) st.pos++;
+          if (skip && name !== "set_duration" && name !== "reset_duration") continue;
           switch (name) {
             case "instrument": st.inst = p >> 1; break;
             case "set_duration": st.fixed = p; break;
@@ -1534,10 +1565,13 @@ function ftPlay(b, maxFrames, followLoop = false) {
             case "slide_down": st.slide = { speed: p >> 4, semis: p & 15, dir: -1, target: null, fresh: true }; st.port = 0; break;
             case "delay": st.delay = 1; break;
             case "clear": st.arp = 0; st.vib = 0; st.port = 0; st.slide = null; break;
+            case "vol_slide": st.volSlide = p; st.volAcc = 0; break;
+            case "groove": grooveIndex = groovePos = p; break;
           }
           if (st.delay) { st.delay = 0; st.late = true; return; }          // Gxx: the rest of this row waits until the next row (bhop)
         } else {
-          if (v === 0x7F) { st.note = 0; }
+          if (skip) { /* a skipped row plays no note */ }
+          else if (v === 0x7F) { st.note = 0; }
           else if (v === 0x7E) { st.released = true; }
           else if (v) { if (!(st.cut & 0x80)) st.cut = 0; trigger(st, c, v); }
           st.wait = st.fixed === null ? b[st.pos++] : st.fixed;
@@ -1562,14 +1596,14 @@ function ftPlay(b, maxFrames, followLoop = false) {
       if (k === "volume") st.seqVal.volume = val;
       else if (k === "duty") st.seqVal.duty = val;
       else if (k === "pitch") { if (s.setting) st.period = st.base + sb(val); else st.period += sb(val); }
-      else if (k === "hipitch") st.period += sb(val) * 16;
+      else if (k === "hipitch") { /* lozft loads hi-pitch sequences but never runs them */ }
       else if (k === "arpeggio" && st.note && !st.arpEnded) {
         let n;
         if (s.setting === 1) n = val + 1;                                    // fixed note
         else if (s.setting === 2) { st.arpRel = (st.arpRel + sb(val)) | 0; n = st.note + st.arpRel; }   // relative: adds up each frame
         else n = st.note + sb(val);                                           // absolute (scheme plays like absolute)
         if (c === 3) st.base = Math.max(1, Math.min(16, n));                  // noise: the arpeggio picks its pitch
-        else st.period = PERIODS[Math.max(0, Math.min(95, n - 1))];
+        else st.period = ftPeriod(n);
         st.arpSeqOn = true;
       }
       pos++;
@@ -1599,10 +1633,11 @@ function ftPlay(b, maxFrames, followLoop = false) {
             if (!followLoop) break;
           }
           enter(target);
-          if (flow && flow[0] === "skip") for (let k = 1; k < flow[1]; k++) { readRow(); row++; }
+          if (flow && flow[0] === "skip") for (let k = 1; k < flow[1]; k++) { readRow(true); row++; }
         }
       }
       flow = readRow();
+      updateGroove();
       started = true;
     }
     for (let c = 0; c < 4; c++) {
@@ -1617,7 +1652,7 @@ function ftPlay(b, maxFrames, followLoop = false) {
       if (st.note && c !== 3) {
         if (st.slide) {
           const sl = st.slide;
-          if (sl.target === null) { sl.target = PERIODS[Math.max(0, Math.min(95, st.note + sl.dir * sl.semis - 1))]; if (!st.slideCur) st.slideCur = st.base; }
+          if (sl.target === null) { sl.target = ftPeriod(st.note + sl.dir * sl.semis); if (!st.slideCur) st.slideCur = st.base; }
           const step = 2 * sl.speed + 1;
           st.slideCur += st.slideCur < sl.target ? Math.min(step, sl.target - st.slideCur) : -Math.min(step, st.slideCur - sl.target);
           eff = st.slideCur;
@@ -1625,11 +1660,16 @@ function ftPlay(b, maxFrames, followLoop = false) {
         st.portOff += st.port; eff += st.portOff;
         if (st.arp && !(st.arpSeqOn && !st.arpEnded)) {
           const off = [0, st.arp >> 4, st.arp & 15][st.arpStep++ % 3];
-          eff = PERIODS[Math.max(0, Math.min(95, st.note + off - 1))];
+          eff = ftPeriod(st.note + off);
         }
         if (st.vib) { st.vibPhase = (st.vibPhase + (st.vib >> 4)) & 63; eff += Math.round(Math.sin(st.vibPhase * Math.PI / 32) * (st.vib & 15)); }
       }
-      const vol = c === 2 ? (st.col ? 15 : 0) : ftVolume(st.col, st.seqVal.volume);
+      if (st.volSlide) {                              // Axy: x up, y down, in eighths of a step per frame
+        const acc = st.volAcc + (st.volSlide >> 4) - (st.volSlide & 15);
+        st.volAcc = acc & 7;
+        st.col = Math.max(0, Math.min(15, st.col + (acc >> 3)));
+      }
+      const vol = c === 2 ? (st.col && st.seqVal.volume ? 15 : 0) : ftVolume(st.col, st.seqVal.volume);
       const duty = st.seqVal.duty ?? st.duty;
       let s = null;
       if (st.note && vol) {
