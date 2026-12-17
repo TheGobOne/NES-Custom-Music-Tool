@@ -1482,6 +1482,8 @@ function ftVolume(col, seq) {
 const FT_PERIODS = [0x7FF, ...PERIODS.map(p => Math.min(p, 0x7FF)),
   12, 12, 11, 10, 10, 9, 8, 8, 7, 7, 6, 6, 6, 5, 5, 5, 4, 4, 4, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 1];
 const ftPeriod = n => FT_PERIODS[Math.max(0, Math.min(127, n))];
+// bhop's vibrato table: 16 depths (high nibble) x the first quarter of a sine (low nibble).
+const FT_VIBRATO = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1,1,1,1,1,1,1,1,0,0,0,0,0,1,1,1,1,1,2,2,2,2,2,2,0,0,0,1,1,1,2,2,2,3,3,3,3,3,3,3,0,0,0,1,1,2,2,3,3,3,4,4,4,4,4,4,0,0,1,2,2,3,3,4,4,5,5,6,6,6,6,6,0,0,1,2,3,4,5,6,7,7,8,8,9,9,9,9,0,1,2,3,4,5,6,7,8,9,9,10,11,11,11,11,0,1,2,4,5,6,7,8,9,10,11,12,12,13,13,13,0,1,3,4,6,8,9,10,12,13,14,14,15,16,16,16,0,2,4,6,8,10,12,13,15,17,18,19,20,21,21,21,0,2,5,8,11,14,16,19,21,23,24,26,27,28,29,29,0,4,8,12,16,20,24,27,31,34,36,38,40,42,43,43,0,6,12,18,24,30,35,40,45,49,53,56,59,61,62,63,0,9,18,27,36,45,53,60,67,74,79,84,88,91,94,95,0,12,24,37,48,60,71,81,90,98,106,112,118,122,125,127];
 
 function ftPlay(b, maxFrames, followLoop = false) {
   const w = o => b[o] | b[o + 1] << 8;
@@ -1517,7 +1519,7 @@ function ftPlay(b, maxFrames, followLoop = false) {
   }
   const ch = [0, 1, 2, 3, 4].map(() => ({ pos: 0, wait: 0, fixed: null, note: 0, base: 0, period: 0, fine: 0x80, col: 15, duty: 0,
     inst: 0, seqPos: {}, seqVal: { volume: 15, duty: null }, cut: 0, released: false,
-    arp: 0, arpRel: 0, arpEnded: false, arpSeqOn: false, arpStep: 0, vib: 0, vibPhase: 0, port: 0, portOff: 0, slide: null, slideCur: 0, delay: 0, late: false,
+    arp: 0, arpRel: 0, arpEnded: false, arpStep: 0, vib: 0, vibAcc: 0, pfx: null, pset: 0, pfxTrig: false, trig: false, muted: true, delayFrames: 0, arpRestore: false,
     volSlide: 0, volAcc: 0 }));
   const out = [[], [], [], []];
   let frame = 0, row = 0, accum = 0, loopStart = null, endFrame = null, endCmd = null;
@@ -1526,17 +1528,17 @@ function ftPlay(b, maxFrames, followLoop = false) {
   enter(0);
   const sb = v => v < 128 ? v : v - 256;
   const trigger = (st, c, n) => {
-    st.note = n; st.released = false;
+    st.note = n; st.released = false; st.seqVal.duty = st.duty;   // a new note starts at the Vxx duty
     if (c === 3) st.base = n; else st.base = ftPeriod(n);
-    st.period = st.base; st.arpRel = 0; st.arpEnded = false; st.arpSeqOn = false; st.portOff = 0; st.slideCur = st.base; st.vibPhase = 0; st.arpStep = 0;
-    if (st.slide) { if (st.slide.fresh) { st.slide.fresh = false; st.slide.target = null; } else st.slide = null; }   // a slide lasts for one note
+    if (st.muted || st.pfx !== "porta") st.period = st.base;      // 3xx glides from where it was (bhop)
+    st.muted = false; st.trig = true;
+    st.arpRel = 0; st.arpEnded = false; st.arpRestore = false;
     for (const k in insts[st.inst] || {}) st.seqPos[k] = 0;
   };
   // skip: a row Dxx passes over. lozft reads past its commands without running them,
   // keeping only the duration ones, and plays no note.
-  const readRow = (skip = false) => {
-    let flow = null;
-    const readChannel = c => {
+  let flow = null, skip = false;               // set by readChannel: flow command seen, row being skipped
+  const readChannel = c => {
       const st = ch[c];
       for (let guard = 0; guard < 64; guard++) {
         const v = b[st.pos++];
@@ -1555,73 +1557,111 @@ function ftPlay(b, maxFrames, followLoop = false) {
             case "jump": case "skip": case "halt": flow = [name, p, st.pos - 2]; break;   // [kind, param, offset]
             case "pitch": st.fine = p; break;
             case "reset_pitch": st.fine = 0x80; break;
-            case "duty": st.duty = p; st.seqVal.duty = null; break;
+            case "duty": st.duty = p; break;                                  // Vxx: used from the next note on (bhop)
             case "note_cut": st.cut = p | 0x80; break;
-            case "arpeggio": st.arp = p; break;
-            case "vibrato": st.vib = p; break;
-            case "portaup": st.port = -p; st.slide = null; break;
-            case "portadown": st.port = p; st.slide = null; break;
-            case "slide_up": st.slide = { speed: p >> 4, semis: p & 15, dir: 1, target: null, fresh: true }; st.port = 0; break;
-            case "slide_down": st.slide = { speed: p >> 4, semis: p & 15, dir: -1, target: null, fresh: true }; st.port = 0; break;
-            case "delay": st.delay = 1; break;
-            case "clear": st.arp = 0; st.vib = 0; st.port = 0; st.slide = null; break;
+            case "arpeggio": st.arp = p; st.arpStep = 0; st.pfx = "arp"; break;     // one pitch effect at a time (bhop)
+            case "vibrato": st.vib = p; if (!p) st.vibAcc = 0; break;
+            case "portaup": st.pfx = "up"; st.pset = p; break;
+            case "portadown": st.pfx = "down"; st.pset = p; break;
+            case "portamento": st.pfx = "porta"; st.pset = p; break;
+            case "slide_up": st.pfx = "noteup"; st.pset = p; st.pfxTrig = true; break;
+            case "slide_down": st.pfx = "notedown"; st.pset = p; st.pfxTrig = true; break;
+            case "delay": st.delayFrames = (p & 0x7F) + 1; break;
+            case "clear": st.pfx = null; break;                               // ends the pitch effects; vibrato stays (bhop)
             case "vol_slide": st.volSlide = p; st.volAcc = 0; break;
             case "groove": grooveIndex = groovePos = p; break;
           }
-          if (st.delay) { st.delay = 0; st.late = true; return; }          // Gxx: the rest of this row waits until the next row (bhop)
+          if (st.delayFrames) return;                                    // Gxx: the rest of this row is read xx frames later (bhop)
         } else {
           if (skip) { /* a skipped row plays no note */ }
-          else if (v === 0x7F) { st.note = 0; }
-          else if (v === 0x7E) { st.released = true; }
+          else if (v === 0x7F) { st.muted = true; }
+          else if (v === 0x7E) {                         // release: running envelopes jump to their release point (bhop)
+            st.released = true;
+            const seqs = insts[st.inst] || {};
+            for (const k in seqs) if (seqs[k].release && st.seqPos[k] < seqs[k].values.length) st.seqPos[k] = seqs[k].release - 1;
+          }
           else if (v) { if (!(st.cut & 0x80)) st.cut = 0; trigger(st, c, v); }
           st.wait = st.fixed === null ? b[st.pos++] : st.fixed;
           return;
         }
       }
-    };
+  };
+  const readRow = (skipping = false) => {
+    flow = null; skip = skipping;
     for (let c = 0; c < 5; c++) {
       const st = ch[c];
-      if (st.late) { st.late = false; readChannel(c); if (st.wait) { st.wait--; continue; } }   // the delayed row, read first
       if (st.wait) { st.wait--; continue; }
       readChannel(c);
     }
+    skip = false;
     return flow;
+  };
+  // bhop's update_pitch_effects: 1xx/2xx slide, 3xx portamento, Qxy/Rxy slide to a note
+  const glide = st => {
+    const target = ftPeriod(st.note);
+    if (st.period < target) st.period = Math.min(target, st.period + st.pset);
+    else if (st.period > target) st.period = Math.max(target, st.period - st.pset);
+  };
+  const pitchEffect = st => {
+    if (st.pfx === "up") st.period = (st.period - st.pset) & 0xFFFF;
+    else if (st.pfx === "down") st.period = (st.period + st.pset) & 0xFFFF;
+    else if (st.pfx === "porta") glide(st);
+    else if (st.pfxTrig) {                           // Qxy/Rxy just set: move the note, speed 2x+1
+      st.pfxTrig = false;
+      st.note += st.pfx === "noteup" ? st.pset & 15 : -(st.pset & 15);
+      st.pset = (st.pset >> 3) | 1;
+      glide(st);
+    } else if (st.trig) st.pfx = null;               // a new note ends it
+    else glide(st);
   };
   const runSeqs = (st, c) => {
     const seqs = insts[st.inst] || {};
     for (const k in seqs) {
       const s = seqs[k]; let pos = st.seqPos[k];
-      if (pos === undefined || pos === null || !s.values.length) continue;
-      const val = s.values[Math.min(pos, s.values.length - 1)];
+      if (k === "arpeggio" && st.arpRestore) {                              // a fixed arpeggio has ended: back to the played note (bhop)
+        st.arpRestore = false;
+        if (c === 3) st.base = st.note; else st.period = st.base;
+        continue;
+      }
+      if (pos === undefined || pos === null || pos >= s.values.length) continue;   // ended: its last value stays (bhop)
+      const val = s.values[pos];
       if (k === "volume") st.seqVal.volume = val;
       else if (k === "duty") st.seqVal.duty = val;
-      else if (k === "pitch") { if (s.setting) st.period = st.base + sb(val); else st.period += sb(val); }
+      else if (k === "pitch") {
+        const arpOn = seqs.arpeggio && st.seqPos.arpeggio < seqs.arpeggio.values.length;
+        if (c === 3) st.base = (s.setting && !arpOn ? st.note : st.base) + sb(val);
+        else st.period = (s.setting && !arpOn ? st.base : st.period) + sb(val);
+      }
       else if (k === "hipitch") { /* lozft loads hi-pitch sequences but never runs them */ }
       else if (k === "arpeggio" && st.note && !st.arpEnded) {
         let n;
         if (s.setting === 1) n = val + 1;                                    // fixed note
         else if (s.setting === 2) { st.arpRel = (st.arpRel + sb(val)) | 0; n = st.note + st.arpRel; }   // relative: adds up each frame
         else n = st.note + sb(val);                                           // absolute (scheme plays like absolute)
-        if (c === 3) st.base = Math.max(1, Math.min(16, n));                  // noise: the arpeggio picks its pitch
+        if (c === 3) st.base = n & 0xFF;                                      // noise: the arpeggio picks its pitch (its low 4 bits, as bhop)
         else st.period = ftPeriod(n);
-        st.arpSeqOn = true;
       }
+      // bhop's tick_sequence_counter: loop at the end, hold at the release point until the note is released
       pos++;
-      if (pos >= s.values.length) { if (s.loop !== null) pos = s.loop; else { pos = s.values.length - 1; if (k === "arpeggio") st.arpEnded = true; } }
+      if (pos === s.values.length) { if (s.loop !== null && s.loop >= s.release) pos = s.loop; }
+      else if (s.release && pos === s.release && !st.released) pos = s.loop !== null && s.loop < s.release ? s.loop : pos - 1;
+      if (pos >= s.values.length && k === "arpeggio") { st.arpEnded = true; st.arpRestore = s.setting === 1; }
       st.seqPos[k] = pos;
     }
     if (!("volume" in seqs)) st.seqVal.volume = 15;
   };
   // FT timing: a row is read whenever the tempo accumulator reaches speed * 150
-  // (speed 1 / tempo 150 = one row per frame).
-  accum = speed * 150;
-  let flow = null, started = false;
+  // (speed 1 / tempo 150 = one row per frame). Like bhop, it starts at 0; the silent
+  // frames before the first row are left out.
+  accum = 0;
+  let rowFlow = null, started = false;
   while (out[0].length < maxFrames) {
     accum += tempo;
     if (accum >= speed * 150) {
       accum -= speed * 150;
       if (started) {                                  // move past the row just played
         let target = null;
+        const flow = rowFlow;
         if (flow && flow[0] === "halt") { if (endFrame === null) { endFrame = out[0].length; endCmd = { at: flow[2], kind: "halt" }; } break; }
         if (flow && flow[0] === "jump") target = flow[1] - 1;
         else if (flow && flow[0] === "skip") target = (frame + 1) % nframes;
@@ -1636,34 +1676,35 @@ function ftPlay(b, maxFrames, followLoop = false) {
           if (flow && flow[0] === "skip") for (let k = 1; k < flow[1]; k++) { readRow(true); row++; }
         }
       }
-      flow = readRow();
+      rowFlow = readRow();
       updateGroove();
       started = true;
+    }
+    if (!started) continue;
+    for (let c = 0; c < 5; c++) {                     // Gxx: read the rest of a delayed row once its frames have passed
+      const st = ch[c];
+      if (st.delayFrames && !--st.delayFrames) { flow = null; readChannel(c); if (flow) rowFlow = flow; }
     }
     for (let c = 0; c < 4; c++) {
       const st = ch[c];
       if (st.cut) {                                   // Sxx: cut the note after xx frames
         if (st.cut & 0x80) st.cut &= 0x7F; else st.cut--;
-        if (!st.cut) st.note = 0;
+        if (!st.cut) st.muted = true;
       }
-      st.arpSeqOn = false;
+      if (st.note && c !== 3) {
+        if (st.pfx === "arp") {                       // 0xy: steps every frame, note playing or not (bhop update_arp)
+          st.period = ftPeriod(st.note + [0, st.arp >> 4, st.arp & 15][st.arpStep]);
+          st.arpStep = (st.arpStep + 1) % 3;
+        } else if (st.pfx) pitchEffect(st);
+      }
       if (st.note) runSeqs(st, c);
       let eff = st.period;
-      if (st.note && c !== 3) {
-        if (st.slide) {
-          const sl = st.slide;
-          if (sl.target === null) { sl.target = ftPeriod(st.note + sl.dir * sl.semis); if (!st.slideCur) st.slideCur = st.base; }
-          const step = 2 * sl.speed + 1;
-          st.slideCur += st.slideCur < sl.target ? Math.min(step, sl.target - st.slideCur) : -Math.min(step, st.slideCur - sl.target);
-          eff = st.slideCur;
-        }
-        st.portOff += st.port; eff += st.portOff;
-        if (st.arp && !(st.arpSeqOn && !st.arpEnded)) {
-          const off = [0, st.arp >> 4, st.arp & 15][st.arpStep++ % 3];
-          eff = ftPeriod(st.note + off);
-        }
-        if (st.vib) { st.vibPhase = (st.vibPhase + (st.vib >> 4)) & 63; eff += Math.round(Math.sin(st.vibPhase * Math.PI / 32) * (st.vib & 15)); }
+      if (st.note && c !== 3 && st.vib) {             // 4xy: bhop's table; low nibble is the speed, high the depth
+        const a = st.vibAcc = (st.vibAcc + (st.vib & 15)) & 0xFF;
+        const v = FT_VIBRATO[(st.vib & 0xF0) | (a & 0x10 ? ~a & 15 : a & 15)];
+        eff += a & 0x20 ? -v : v;
       }
+      st.trig = false;
       if (st.volSlide) {                              // Axy: x up, y down, in eighths of a step per frame
         const acc = st.volAcc + (st.volSlide >> 4) - (st.volSlide & 15);
         st.volAcc = acc & 7;
@@ -1672,7 +1713,7 @@ function ftPlay(b, maxFrames, followLoop = false) {
       const vol = c === 2 ? (st.col && st.seqVal.volume ? 15 : 0) : ftVolume(st.col, st.seqVal.volume);
       const duty = st.seqVal.duty ?? st.duty;
       let s = null;
-      if (st.note && vol) {
+      if (st.note && !st.muted && vol) {
         if (c === 3) s = { rate: ((st.base - 1) & 15) ^ 15, mode: duty & 1, vol };
         else {
           const timer = eff + 0x80 - st.fine;
